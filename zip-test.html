@@ -62,7 +62,7 @@
   }
 
   // ---- 環境チェック ----
-  log('画面バージョン: 2026-12-12 v1');
+  log('画面バージョン: 2026-12-26 v2');
   log('安全な接続(HTTPS): ' + (window.isSecureContext ? 'はい' : 'いいえ'), window.isSecureContext ? 'ok' : 'ng');
   log('共有メニュー(navigator.share): ' + (navigator.share ? 'あり' : 'なし'), navigator.share ? 'ok' : 'ng');
   log('ファイル共有(canShare): ' + (navigator.canShare ? 'あり' : 'なし'), navigator.canShare ? 'ok' : 'ng');
@@ -217,7 +217,7 @@
   });
 
   btnShare.addEventListener('click', function () {
-    navigator.share({ files: [zipFile], title: zipFile.name }).then(function () {
+    navigator.share({ files: [zipFile] }).then(function () {
       log('共有メニュー: 完了', 'ok');
     }).catch(function (e) { log('共有メニュー: ' + e.name + ' ' + e.message, 'ng'); });
   });
