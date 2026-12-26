@@ -125,13 +125,17 @@ function detail(id) {
   const items = state.items.filter(x => x.shopId === id);
   const visits = state.visits.filter(x => x.shopId === id).sort((a, b) => b.visitDate.localeCompare(a.visitDate) || timeMs(b.createdAt) - timeMs(a.createdAt));
   frame(shop.name, '');
-  const itemHtml = items.map(i => `<div class="card line"><span>${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
+  const thumbs = list => list.length ? `<div class="row">${list.map(p => `<img class="thumb" alt="写真" src="${imageUrl(p.thumb)}">`).join('')}</div>` : '';
+  const latest = i => { for (const v of visits) { const p = state.photos.find(x => x.visitId === v.id && x.itemId === i.id && x.thumb); if (p) return thumbs([p]); } return ''; };
+  const itemHtml = items.map(i => `<div class="card line">${latest(i)}<span class="grow">${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
   const visitHtml = visits.map(v => {
+    const left = new Set(state.photos.filter(p => p.visitId === v.id && p.thumb));
+    const take = test => { const list = [...left].filter(test); list.forEach(p => left.delete(p)); return thumbs(list); };
     const bought = state.visitItems.filter(x => x.visitId === v.id).map(x =>
-      `<div>${safeText(state.items.find(i => i.id === x.itemId)?.name || '商品')}${x.price != null ? `　${x.price}円` : ''}　${stars(x.rating)}　${safeText(x.comment || '')}</div>`).join('');
-    const photos = state.photos.filter(p => p.visitId === v.id && p.thumb).map(p => `<img class="thumb" alt="写真" src="${imageUrl(p.thumb)}">`).join('');
+      `<div>${safeText(state.items.find(i => i.id === x.itemId)?.name || '商品')}${x.price != null ? `　${x.price}円` : ''}　${stars(x.rating)}　${safeText(x.comment || '')}</div>${take(p => p.itemId === x.itemId)}`).join('');
+    const photos = take(() => true);
     return `<article class="card"><b>${safeText(v.visitDate)}</b> <span class="stars">${stars(v.rating)}</span><p class="text">${safeText(v.impression || '')}</p>
-      ${bought}<div class="row">${photos}</div><button class="secondary" data-visit="${v.id}">訪問を修正</button></article>`;
+      ${bought}${photos}<button class="secondary" data-visit="${v.id}">訪問を修正</button></article>`;
   }).join('');
   view.insertAdjacentHTML('beforeend', `<p>${shop.isClosed ? '<span class="error">閉店</span>　' : ''}${safeText([shop.address, shop.phone].filter(Boolean).join('　'))}</p>
     ${shop.memo ? `<p class="text">${safeText(shop.memo)}</p>` : ''}
@@ -225,7 +229,7 @@ function itemForm(shopId, existing) {
     ${deletable(existing) ? '<button type="button" class="secondary" id="delete">端末から削除</button>' : ''}</div></form>`);
   $('#cancel').onclick = () => detail(shopId);
   $('#delete')?.addEventListener('click', async () => {
-    if (state.visitItems.some(x => x.itemId === existing.id)) return say('この商品は訪問の記録で使っているため、削除できません');
+    if (state.visitItems.some(x => x.itemId === existing.id) || state.photos.some(x => x.itemId === existing.id)) return say('この商品は訪問の記録で使っているため、削除できません');
     if (!confirm(`「${existing.name}」を端末から削除しますか？`)) return;
     await DB.deleteRecord('items', existing);
     await showSaved(shopId, '削除しました');
@@ -294,22 +298,23 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
   const items = state.items.filter(i => i.shopId === shopId);
   const oldLinks = editing ? state.visitItems.filter(x => x.visitId === editing.id) : [];
   const start = draft || {visitDate: editing?.visitDate || localDate(), rating: editing?.rating, impression: editing?.impression, purchases: oldLinks, photos: []};
-  const picked = [...(start.photos || [])];
+  const picked = (start.photos || []).map(p => ({...p})), urls = new Map();
+  const pickedUrl = p => urls.get(p.thumb) || urls.set(p.thumb, imageUrl(p.thumb)).get(p.thumb);
   let touched = !!draft, closed = false, shrinking = false, saving = false;
   const screen = frame(editing ? '訪問を修正' : '訪問を記録', `<p>${safeText(state.shops.find(s => s.id === shopId)?.name)}</p><form id="visit-form" class="stack">
     <label>日付 *<input name="visitDate" type="date" required value="${safeText(start.visitDate)}"></label>
     <label>評価<select name="rating">${ratingOptions(start.rating, '選ばない')}</select></label>
     <label>感想<textarea name="impression">${safeText(start.impression)}</textarea></label>
     <h2>買った商品</h2><div id="purchases"></div><button type="button" class="secondary" id="add-purchase">買った商品を追加</button>
-    <h2>写真</h2><div id="saved-photos" class="row"></div><div id="photo-previews" class="row"></div>
-    <label>写真を撮る・選ぶ（複数可）<input name="photos" type="file" accept="image/*" multiple></label><div id="photo-state" class="hint"></div>
+    <h2>お店や全体の写真</h2><div id="visit-photos"><div class="row saved-photos"></div><div class="row photo-previews"></div>
+    <label>写真を撮る・選ぶ（複数可）<input name="photos" type="file" accept="image/*" multiple></label><div id="photo-state" class="hint photo-state"></div></div>
     <div id="leave"></div>
     <div class="actions"><button>保存</button><button type="button" class="secondary" id="cancel">戻る</button>
     ${deletable(editing) ? '<button type="button" class="secondary" id="delete-visit">訪問を削除</button>' : ''}</div></form>`);
   const form = $('#visit-form'), box = $('#purchases'), saveButton = form.querySelector('.actions button:not([type=button])');
   const field = name => form.elements.namedItem(name);
   const onScreen = () => screen === screenNo;
-  const readPurchases = () => [...box.querySelectorAll('.purchase')].map(node => ({id: node.dataset.id || '', itemId: node.querySelector('.p-item').value,
+  const readPurchases = () => [...box.querySelectorAll('.purchase')].map(node => ({id: node.dataset.id || '', key: node.dataset.key, itemId: node.querySelector('.p-item').value,
     newName: node.querySelector('.p-new').value, price: node.querySelector('.p-price').value, rating: node.querySelector('.p-rating').value, comment: node.querySelector('.p-comment').value}));
   const keepDraft = () => {
     if (closed || !onScreen()) return Promise.resolve();
@@ -323,37 +328,66 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
     const node = document.createElement('div'), link = oldLinks.find(x => x.id === p.id), itemId = items.some(i => i.id === p.itemId) ? p.itemId : '';
     node.className = 'card purchase';
     node.dataset.id = link ? link.id : '';
+    node.dataset.key = p.key || uuid();
     node.innerHTML = `<label>商品<select class="p-item"><option value="">新しい商品</option>${items.map(i => `<option value="${i.id}" ${i.id === itemId ? 'selected' : ''}>${safeText(i.name)}</option>`).join('')}</select></label>
       <label class="new-product" ${itemId ? 'hidden' : ''}>新しい商品名<input class="p-new" value="${safeText(p.newName)}"></label>
       <div class="grid"><label>値段（円）<input class="p-price" inputmode="numeric" value="${safeText(p.price)}"></label><label>評価<select class="p-rating">${ratingOptions(p.rating, 'なし')}</select></label></div>
-      <label>ひとこと<input class="p-comment" value="${safeText(p.comment)}"></label><button type="button" class="secondary remove">この商品を外す</button>`;
+      <label>ひとこと<input class="p-comment" value="${safeText(p.comment)}"></label>
+      <div class="row saved-photos"></div><div class="row photo-previews"></div>
+      <label>この商品の写真<input class="p-photos" type="file" accept="image/*" multiple></label><div class="hint photo-state"></div>
+      <button type="button" class="secondary remove">この商品を外す</button>`;
     const select = node.querySelector('.p-item');
     select.onchange = () => { node.querySelector('.new-product').hidden = !!select.value; };
     node.querySelector('.remove').onclick = () => {
       if (link && !deletable(link)) return say('送信したことがある商品は、PCで削除してください');
+      const moved = picked.filter(x => x.key === node.dataset.key);
+      moved.forEach(x => { x.key = ''; });
       node.remove();
+      showPicked();
+      showSavedPhotos();
+      if (moved.length && !shrinking) { showCount(''); say('外した商品の写真は「お店や全体の写真」へ移しました'); }
       keepDraft();
     };
+    node.querySelector('.p-photos').onchange = event => addPhotos(event.target, node.dataset.key);
     box.append(node);
   }
+  // 写真は「訪問の写真」(key='') か「買った商品の写真」(key=その欄の番号) に分けて並べる
+  const rows = () => [...box.querySelectorAll('.purchase')];
+  const areaOf = key => key ? rows().find(node => node.dataset.key === key) : $('#visit-photos');
   function showPicked() {
-    $('#photo-previews').innerHTML = picked.map((p, i) => `<figure class="photo"><img class="thumb" data-photo-preview alt="選んだ写真" src="${imageUrl(p.thumb)}"><button type="button" class="secondary" data-remove-photo="${i}">外す</button></figure>`).join('');
-    $('#photo-previews').querySelectorAll('[data-remove-photo]').forEach(b => {
-      b.onclick = () => {
-        if (saving) return;
-        picked.splice(Number(b.dataset.removePhoto), 1);
-        showPicked();
-        if (!shrinking) $('#photo-state').textContent = `${picked.length}枚を選んでいます`;
-        keepDraft();
-      };
-    });
+    for (const area of [$('#visit-photos'), ...rows()]) {
+      const key = area.dataset.key || '';
+      area.querySelector('.photo-previews').innerHTML = picked.map((p, i) => (p.key || '') !== key ? '' :
+        `<figure class="photo"><img class="thumb" data-photo-preview alt="選んだ写真" src="${pickedUrl(p)}"><button type="button" class="secondary" data-remove-photo="${i}">外す</button></figure>`).join('');
+      area.querySelectorAll('[data-remove-photo]').forEach(b => {
+        b.onclick = () => {
+          if (saving) return;
+          picked.splice(Number(b.dataset.removePhoto), 1);
+          showPicked();
+          if (!shrinking) showCount(key);
+          keepDraft();
+        };
+      });
+    }
+  }
+  function showCount(key, failed = 0) {
+    const area = areaOf(key);
+    if (area) area.querySelector('.photo-state').textContent = `${picked.filter(p => (p.key || '') === key).length}枚を選んでいます${failed ? `（${failed}枚は読み込めませんでした。選び直してください）` : ''}`;
   }
   function showSavedPhotos() {
-    const photos = editing ? state.photos.filter(p => p.visitId === editing.id) : [];
+    const photos = editing ? state.photos.filter(p => p.visitId === editing.id) : [], shown = new Set();
     const canDelete = p => deletable(p) || p.id === brokenPhotoId;
-    $('#saved-photos').innerHTML = photos.map(p => `<figure class="photo">${p.thumb ? `<img class="thumb" alt="保存済みの写真" src="${imageUrl(p.thumb)}">` : '<span class="hint">表示できない写真</span>'}
-      ${canDelete(p) ? `<button type="button" class="secondary" data-delete-photo="${p.id}">削除</button>` : ''}</figure>`).join('');
-    $('#saved-photos').querySelectorAll('[data-delete-photo]').forEach(b => {
+    const draw = (area, list) => {
+      area.querySelector('.saved-photos').innerHTML = list.map(p => `<figure class="photo">${p.thumb ? `<img class="thumb" alt="保存済みの写真" src="${imageUrl(p.thumb)}">` : '<span class="hint">表示できない写真</span>'}
+        ${canDelete(p) ? `<button type="button" class="secondary" data-delete-photo="${p.id}">削除</button>` : ''}</figure>`).join('');
+      list.forEach(p => shown.add(p.id));
+    };
+    for (const node of rows()) {
+      const link = oldLinks.find(x => x.id === node.dataset.id);
+      draw(node, link ? photos.filter(p => p.itemId === link.itemId && !shown.has(p.id)) : []);
+    }
+    draw($('#visit-photos'), photos.filter(p => !shown.has(p.id)));
+    form.querySelectorAll('[data-delete-photo]').forEach(b => {
       b.onclick = async () => {
         if (!confirm('この写真を端末から削除しますか？')) return;
         await DB.applyBatch([{table: 'photos', id: b.dataset.deletePhoto, delete: true}]);
@@ -363,33 +397,36 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
       };
     });
   }
-
-  (start.purchases || []).forEach(addPurchase);
-  showPicked();
-  showSavedPhotos();
-  form.addEventListener('input', event => { if (event.target !== field('photos')) keepDraft(); });
-  $('#add-purchase').onclick = () => addPurchase();
-  field('photos').onchange = async () => {
-    const files = [...field('photos').files];
+  async function addPhotos(input, key) {
+    const files = [...input.files], stateBox = areaOf(key).querySelector('.photo-state');
     if (!files.length || shrinking) return;
-    shrinking = saveButton.disabled = field('photos').disabled = true;
+    const lock = on => { shrinking = saveButton.disabled = on; form.querySelectorAll('input[type=file]').forEach(x => { x.disabled = on; }); };
+    lock(true);
     let failed = 0;
     for (const [i, file] of files.entries()) {
       if (closed || !onScreen()) return;
-      $('#photo-state').textContent = `写真を準備しています… ${i + 1}/${files.length}`;
+      stateBox.textContent = `写真を準備しています… ${i + 1}/${files.length}`;
       try {
         const photo = await shrinkPhoto(file);
         if (closed || !onScreen()) return;
-        picked.push(photo);
+        picked.push({...photo, key: areaOf(key) ? key : ''});     // 途中で商品の欄を外したら、訪問の写真にする
         showPicked();
         await keepDraft();
       } catch { failed++; }
     }
     if (!onScreen()) return;
-    shrinking = saveButton.disabled = field('photos').disabled = false;
-    field('photos').value = '';
-    $('#photo-state').textContent = `${picked.length}枚を選んでいます${failed ? `（${failed}枚は読み込めませんでした。選び直してください）` : ''}`;
-  };
+    lock(false);
+    input.value = '';
+    showCount(areaOf(key) ? key : '', failed);
+  }
+
+  (start.purchases || []).forEach(addPurchase);
+  for (const p of picked) if (p.key && !areaOf(p.key)) p.key = '';
+  showPicked();
+  showSavedPhotos();
+  form.addEventListener('input', event => { if (event.target.type !== 'file') keepDraft(); });
+  $('#add-purchase').onclick = () => { addPurchase(); if (shrinking) box.lastElementChild.querySelector('.p-photos').disabled = true; };
+  field('photos').onchange = () => addPhotos(field('photos'), '');
   $('#cancel').onclick = () => {
     if (!touched) { closed = true; return leave(); }
     $('#leave').innerHTML = `<div class="warning"><b>書きかけの内容をどうしますか？</b><div class="actions"><button type="button" id="draft-keep">残して戻る</button><button type="button" id="draft-discard" class="secondary">捨てて戻る</button></div></div>`;
@@ -422,12 +459,12 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
       const visit = {...values, shopId, ...await meta(editing)};
       check('visits', visit);
       if (!same(editing, values, Object.keys(values))) changes.push({table: 'visits', row: visit});
-      const keptLinks = new Set(), added = new Map();
+      const keptLinks = new Set(), added = new Map(), itemOfRow = new Map();
       for (const p of readPurchases()) {
         const link = oldLinks.find(x => x.id === p.id), name = p.newName.trim();
         if (link) keptLinks.add(link.id);
         if (!p.itemId && !name) {
-          if (link || p.price.trim() || p.rating || p.comment.trim()) throw Error('買った商品の商品名を入れてください');
+          if (link || p.price.trim() || p.rating || p.comment.trim() || picked.some(x => x.key === p.key)) throw Error('買った商品の商品名を入れてください');
           continue;
         }
         const price = parsePrice(p.price, p.itemId ? items.find(i => i.id === p.itemId).name : name);
@@ -441,6 +478,9 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
             added.set(normalizeSearch(name), itemId = item.id);
           }
         }
+        itemOfRow.set(p.key, itemId);
+        if (link && link.itemId !== itemId && !oldLinks.some(x => x !== link && x.itemId === link.itemId))    // 商品を選び直したら、まだ送っていない写真も付け替える
+          for (const photo of state.photos.filter(x => x.visitId === visit.id && x.itemId === link.itemId && deletable(x))) changes.push({table: 'photos', row: {...photo, itemId}});
         const linkValues = {itemId, price, rating: p.rating ? Number(p.rating) : null, comment: p.comment.trim()};
         if (same(link, linkValues, Object.keys(linkValues))) continue;
         const {createdAt, ...info} = await meta(link);
@@ -450,7 +490,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
       }
       for (const link of oldLinks) if (!keptLinks.has(link.id) && deletable(link)) changes.push({table: 'visitItems', id: link.id, delete: true});
       for (const p of picked) {
-        const id = uuid(), row = {id, visitId: visit.id, itemId: null, fileName: `${id}.jpg`, width: p.width, height: p.height, createdAt: now,
+        const id = uuid(), row = {id, visitId: visit.id, itemId: itemOfRow.get(p.key) || null, fileName: `${id}.jpg`, width: p.width, height: p.height, createdAt: now,
           pending: true, everShared: false, localNew: true, thumb: p.thumb, fullImage: p.fullImage};
         check('photos', row);
         changes.push({table: 'photos', row});
