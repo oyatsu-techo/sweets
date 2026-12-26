@@ -1,0 +1,653 @@
+// 画面の処理。ZIP・検査・突き合わせは core.js、端末への保存は db.js。
+import * as DB from './db.js';
+import {APP_ID, SCHEMA_VERSION, APP_VERSION, localDate, normalizeSearch, digits, safeText, validateRow, validateData,
+  makeZip, readZip, mergeRecords, timeMs, splitPhotos} from './core.js';
+
+const $ = s => document.querySelector(s);
+const view = $('#view');
+const LOCAL_KEYS = ['pending', 'everShared', 'localNew', 'thumb', 'fullImage'];   // ZIPに入れない、端末だけの項目
+const FIELD_NAMES = {name: '名前', price: '値段', rating: '評価', visitDate: '訪問日', isClosed: '閉店の印', shopId: '店', itemId: '商品', visitId: '訪問'};
+let state = null;        // 端末にある全記録
+let prepared = [];       // 送信用ZIP
+let part = 0;            // 次に送るZIPの番号
+let allSent = false;
+let screenNo = 0;        // 画面を切り替えるたびに増える。古い画面の後始末に使う
+let imageUrls = [];
+
+const uuid = () => DB.id();
+const iso = () => new Date().toISOString();
+const deletable = row => !!row?.localNew && !row.everShared;    // 一度もZIPに入れていない、この端末で作った記録
+const withoutLocal = row => Object.fromEntries(Object.entries(row).filter(([key]) => !LOCAL_KEYS.includes(key)));
+const same = (a, b, keys) => !!a && keys.every(key => (a[key] ?? '') === (b[key] ?? ''));
+
+// ---------- 共通 ----------
+function say(text) {
+  const box = $('#notice');
+  box.textContent = text;
+  box.classList.add('show');
+  clearTimeout(say.timer);
+  say.timer = setTimeout(() => box.classList.remove('show'), 6000);
+}
+function frame(title, body) {
+  screenNo++;
+  imageUrls.forEach(url => URL.revokeObjectURL(url));
+  imageUrls = [];
+  view.innerHTML = `<h1>${safeText(title)}</h1>${body}`;
+  window.scrollTo(0, 0);
+  return screenNo;
+}
+function imageUrl(bytes) {
+  const url = URL.createObjectURL(new Blob([bytes], {type: 'image/jpeg'}));
+  imageUrls.push(url);
+  return url;
+}
+async function refresh() {
+  state = await DB.all();
+  const count = Object.values(state).flat().filter(row => row.pending).length;
+  $('#pending').textContent = `PCで未確認 ${count}件`;
+  return count;
+}
+const stars = n => n ? '★'.repeat(n) + '☆'.repeat(5 - n) : '';
+const ratingOptions = (value, empty) => `<option value="">${empty}</option>` +
+  [1, 2, 3, 4, 5].map(n => `<option value="${n}" ${Number(value) === n ? 'selected' : ''}>${n} ★</option>`).join('');
+
+// 二度押しで二重に保存しない
+function onSubmit(form, save) {
+  let busy = false;
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    try { await save(); }
+    catch (err) { say(`保存できません: ${err.message}`); }
+    finally { busy = false; }
+  });
+}
+function parsePrice(raw, label) {
+  const text = String(raw ?? '').normalize('NFKC').replace(/[,、\s¥\\]/g, '').replace(/円$/, '');
+  if (text === '') return null;
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw Error(`${label}の値段は、0以上の整数で入れてください`);
+  return Number(text);
+}
+function recordLabel(table, row) {
+  const find = (name, id) => state[name].find(x => x.id === id);
+  if (table === 'shops') return row.name || '店';
+  if (table === 'items') return row.name || '商品';
+  const visit = table === 'visits' ? row : find('visits', row.visitId);
+  const visitLabel = `${find('shops', visit?.shopId)?.name || '店'}の${visit?.visitDate || ''}の訪問`;
+  if (table === 'visitItems') return `${visitLabel}で買った${find('items', row.itemId)?.name || '商品'}`;
+  return table === 'photos' ? `${visitLabel}の写真` : visitLabel;
+}
+// PC版と同じ条件で検査し、利用者に分かる言葉で知らせる
+function check(table, row) {
+  try { validateRow(table, row); }
+  catch (err) {
+    const [, field, reason] = /\.(\w+): (.*)$/.exec(err.message) || [, '', err.message];
+    const error = Error(`${recordLabel(table, row)}の${FIELD_NAMES[field] || '内容'}を確認してください（${reason}）`);
+    error.table = table;
+    error.row = row;
+    throw error;
+  }
+}
+
+// ---------- 検索 ----------
+async function search() {
+  await refresh();
+  const draft = await DB.loadDraft();
+  const screen = frame('お店を探す', `<div id="draft-box"></div>
+    <label>店名・よみ・電話番号・住所・商品名<input id="q" type="search" autocomplete="off" placeholder="入力して検索"></label>
+    <div class="actions top-gap"><button id="new-shop">新しい店を登録</button><button class="secondary" id="transfer">送信と読み込み</button></div>
+    <p class="hint" id="old-pending"></p><div id="results"></div>`);
+  $('#q').addEventListener('input', renderResults);
+  $('#new-shop').onclick = () => shopForm();
+  $('#transfer').onclick = transfer;
+  const old = Object.values(state).flat().filter(row => row.pending && Date.now() - timeMs(row.updatedAt || row.createdAt) > 7 * 86400000).length;
+  if (old) $('#old-pending').textContent = `PCで未確認のまま7日以上たった記録が ${old}件あります。「送信と読み込み」を開いてください。`;
+  renderResults();
+  if (draft) showDraftChoice($('#draft-box'), draft, () => { if (screen === screenNo) $('#draft-box').innerHTML = ''; });
+}
+function renderResults() {
+  const term = normalizeSearch($('#q').value), number = digits($('#q').value);
+  const found = state.shops.filter(shop => {
+    const text = [shop.name, shop.reading, shop.phone, shop.address, ...state.items.filter(i => i.shopId === shop.id).map(i => i.name)].map(normalizeSearch).join('|');
+    return !term || text.includes(term) || (!!number && digits(shop.phone).includes(number));
+  });
+  $('#results').innerHTML = found.map(shop => `<button class="card result full secondary" data-id="${shop.id}"><span><b>${safeText(shop.name)}</b>${shop.isClosed ? '　<span class="error">閉店</span>' : ''}
+    <span class="hint block">${safeText([shop.reading, shop.address, shop.phone].filter(Boolean).join('　'))}</span></span></button>`).join('')
+    || '<p class="hint">見つかりません。新しい店を登録できます。</p>';
+  $('#results').querySelectorAll('[data-id]').forEach(b => { b.onclick = () => detail(b.dataset.id); });
+}
+
+// ---------- 店の詳細 ----------
+function detail(id) {
+  const shop = state.shops.find(x => x.id === id);
+  if (!shop) return search();
+  const items = state.items.filter(x => x.shopId === id);
+  const visits = state.visits.filter(x => x.shopId === id).sort((a, b) => b.visitDate.localeCompare(a.visitDate) || timeMs(b.createdAt) - timeMs(a.createdAt));
+  frame(shop.name, '');
+  const itemHtml = items.map(i => `<div class="card line"><span>${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
+  const visitHtml = visits.map(v => {
+    const bought = state.visitItems.filter(x => x.visitId === v.id).map(x =>
+      `<div>${safeText(state.items.find(i => i.id === x.itemId)?.name || '商品')}${x.price != null ? `　${x.price}円` : ''}　${stars(x.rating)}　${safeText(x.comment || '')}</div>`).join('');
+    const photos = state.photos.filter(p => p.visitId === v.id && p.thumb).map(p => `<img class="thumb" alt="写真" src="${imageUrl(p.thumb)}">`).join('');
+    return `<article class="card"><b>${safeText(v.visitDate)}</b> <span class="stars">${stars(v.rating)}</span><p class="text">${safeText(v.impression || '')}</p>
+      ${bought}<div class="row">${photos}</div><button class="secondary" data-visit="${v.id}">訪問を修正</button></article>`;
+  }).join('');
+  view.insertAdjacentHTML('beforeend', `<p>${shop.isClosed ? '<span class="error">閉店</span>　' : ''}${safeText([shop.address, shop.phone].filter(Boolean).join('　'))}</p>
+    ${shop.memo ? `<p class="text">${safeText(shop.memo)}</p>` : ''}
+    <div class="actions"><button id="add-visit">この店に訪問を追加</button><button class="secondary" id="edit-shop">店を修正</button></div>
+    <h2>訪問</h2>${visitHtml || '<p>訪問記録はまだありません</p>'}
+    <h2>商品</h2>${itemHtml || '<p>商品はまだありません</p>'}
+    <div class="actions"><button class="secondary" id="add-item">商品を追加</button><button class="secondary" id="back">検索へ戻る</button></div>`);
+  $('#add-visit').onclick = () => openVisit(id);
+  $('#edit-shop').onclick = () => shopForm(shop);
+  $('#add-item').onclick = () => itemForm(id);
+  $('#back').onclick = search;
+  view.querySelectorAll('[data-item]').forEach(b => { b.onclick = () => itemForm(id, state.items.find(i => i.id === b.dataset.item)); });
+  view.querySelectorAll('[data-visit]').forEach(b => { b.onclick = () => openVisit(id, b.dataset.visit); });
+}
+async function showSaved(shopId, message) {
+  await refresh();
+  await detail(shopId);
+  say(message);
+}
+async function meta(existing) {     // 新規・修正で共通の管理項目
+  const now = iso();
+  return {id: existing?.id || uuid(), createdAt: existing?.createdAt || now, updatedAt: DB.nowAfter(existing?.updatedAt), updatedBy: await DB.deviceId(),
+    pending: true, everShared: existing?.everShared || false, localNew: existing?.localNew ?? true};
+}
+
+// ---------- 店 ----------
+function similarName(a, b) {
+  a = normalizeSearch(a); b = normalizeSearch(b);
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 4) return false;
+  if (a.includes(b) || b.includes(a)) return true;
+  let prev = Array.from({length: b.length + 1}, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length] <= Math.max(1, Math.floor(Math.min(a.length, b.length) * .2));
+}
+function shopForm(existing) {
+  frame(existing ? '店を修正' : '新しい店を登録', `<form id="shop-form" class="stack">
+    <label>店名 *<input name="name" required value="${safeText(existing?.name)}"></label>
+    <label>よみ<input name="reading" value="${safeText(existing?.reading)}"></label>
+    <label>住所<input name="address" value="${safeText(existing?.address)}"></label>
+    <label>電話番号<input name="phone" inputmode="tel" value="${safeText(existing?.phone)}"></label>
+    <label>メモ<textarea name="memo">${safeText(existing?.memo)}</textarea></label>
+    <label class="check"><input name="isClosed" type="checkbox" ${existing?.isClosed ? 'checked' : ''}> 閉店した</label>
+    <div id="duplicates"></div>
+    <div class="actions"><button>保存</button><button type="button" class="secondary" id="cancel">戻る</button>
+    ${deletable(existing) ? '<button type="button" class="secondary" id="delete">端末から削除</button>' : ''}</div></form>`);
+  let confirmed = false;
+  $('#cancel').onclick = () => existing ? detail(existing.id) : search();
+  $('#delete')?.addEventListener('click', async () => {
+    if (state.items.some(i => i.shopId === existing.id) || state.visits.some(v => v.shopId === existing.id)) return say('この店には商品か訪問の記録があるため、削除できません');
+    if (!confirm(`「${existing.name}」を端末から削除しますか？`)) return;
+    await DB.deleteRecord('shops', existing);
+    await search();
+    say('削除しました');
+  });
+  onSubmit($('#shop-form'), async () => {
+    const f = new FormData($('#shop-form')), text = key => String(f.get(key) || '').trim();
+    const values = {name: text('name'), reading: text('reading'), address: text('address'), phone: text('phone'), memo: text('memo'), isClosed: f.has('isClosed') ? 1 : 0};
+    if (!values.name) throw Error('店名を入れてください');
+    if (!existing && !confirmed) {
+      const phone = digits(values.phone);
+      const duplicates = state.shops.filter(s => similarName(s.name, values.name) || (phone && digits(s.phone) === phone));
+      if (duplicates.length) {
+        $('#duplicates').innerHTML = `<div class="warning"><b>登録済みではありませんか？</b><div class="actions">${duplicates.map(s =>
+          `<button type="button" class="secondary" data-open="${s.id}">${safeText(s.name)}を開く</button>`).join('')}<button type="button" id="continue">そのまま登録</button></div></div>`;
+        $('#duplicates').querySelectorAll('[data-open]').forEach(b => { b.onclick = () => detail(b.dataset.open); });
+        $('#continue').onclick = () => { confirmed = true; $('#shop-form').requestSubmit(); };
+        $('#duplicates').scrollIntoView({block: 'center'});
+        return;
+      }
+    }
+    if (existing && same(existing, values, Object.keys(values))) return detail(existing.id);
+    const row = {...values, ...await meta(existing)};
+    check('shops', row);
+    await DB.saveRecord('shops', row);
+    await showSaved(row.id, '保存しました');
+  });
+}
+
+// ---------- 商品 ----------
+function itemForm(shopId, existing) {
+  frame(existing ? '商品を修正' : '商品を追加', `<form id="item-form" class="stack">
+    <label>商品名 *<input name="name" required value="${safeText(existing?.name)}"></label>
+    <label>現在の値段（円）<input name="price" inputmode="numeric" value="${safeText(existing?.price)}"></label>
+    <label>メモ<textarea name="memo">${safeText(existing?.memo)}</textarea></label>
+    <div class="actions"><button>保存</button><button type="button" class="secondary" id="cancel">戻る</button>
+    ${deletable(existing) ? '<button type="button" class="secondary" id="delete">端末から削除</button>' : ''}</div></form>`);
+  $('#cancel').onclick = () => detail(shopId);
+  $('#delete')?.addEventListener('click', async () => {
+    if (state.visitItems.some(x => x.itemId === existing.id)) return say('この商品は訪問の記録で使っているため、削除できません');
+    if (!confirm(`「${existing.name}」を端末から削除しますか？`)) return;
+    await DB.deleteRecord('items', existing);
+    await showSaved(shopId, '削除しました');
+  });
+  onSubmit($('#item-form'), async () => {
+    const f = new FormData($('#item-form')), name = String(f.get('name')).trim();
+    if (!name) throw Error('商品名を入れてください');
+    const values = {name, price: parsePrice(f.get('price'), name), memo: String(f.get('memo')).trim()};
+    if (existing && same(existing, values, Object.keys(values))) return detail(shopId);
+    const row = {...values, shopId, ...await meta(existing)};
+    check('items', row);
+    await DB.saveRecord('items', row);
+    await showSaved(shopId, '保存しました');
+  });
+}
+
+// ---------- 訪問 ----------
+// 書きかけがあれば、上書きする前に必ず続けるか捨てるかを選んでもらう
+function showDraftChoice(box, draft, afterDiscard) {
+  const shop = state.shops.find(s => s.id === draft.shopId);
+  box.innerHTML = `<div class="warning"><b>書きかけの訪問があります</b><p>${safeText(shop?.name || '（店が見つかりません）')}　${safeText(draft.visitDate)}</p>
+    <div class="actions">${shop ? '<button id="draft-continue">続ける</button>' : ''}<button id="draft-discard" class="secondary">捨てる</button></div></div>`;
+  $('#draft-continue')?.addEventListener('click', () => resumeDraft(draft));
+  $('#draft-discard').onclick = async () => {
+    if (!confirm('書きかけの訪問を捨てますか？')) return;
+    await DB.clearDraft();
+    afterDiscard();
+  };
+}
+async function openVisit(shopId, visitId = null, brokenPhotoId = null) {
+  const draft = await DB.loadDraft();
+  const open = () => visitForm(shopId, state.visits.find(v => v.id === visitId) || null, null, brokenPhotoId);
+  if (!draft) return open();
+  frame('書きかけの訪問', '<div id="draft-box"></div><button class="secondary" id="back">店へ戻る</button>');
+  $('#back').onclick = () => detail(shopId);
+  showDraftChoice($('#draft-box'), draft, open);
+}
+function resumeDraft(draft) {
+  const visit = draft.visitId ? state.visits.find(v => v.id === draft.visitId) : null;
+  if (draft.visitId && !visit) {
+    const purchases = draft.purchases.map(p => ({...p, id: ''}));
+    visitForm(draft.shopId, null, {...draft, visitId: null, purchases});
+    return say('修正していた訪問が見つからないため、新しい訪問として開きました');
+  }
+  visitForm(draft.shopId, visit, draft);
+}
+async function shrinkPhoto(file) {
+  const bitmap = await createImageBitmap(file);
+  const jpeg = async max => {
+    const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height)), canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .85));
+    const size = {width: canvas.width, height: canvas.height};
+    canvas.width = canvas.height = 0;     // iPhoneのメモリーを早めに空ける
+    if (!blob || blob.type !== 'image/jpeg') throw Error('JPEGに変換できません');
+    return {bytes: await blob.arrayBuffer(), ...size};
+  };
+  try {
+    const full = await jpeg(1600), thumb = await jpeg(320);
+    return {fullImage: full.bytes, thumb: thumb.bytes, width: full.width, height: full.height};
+  } finally { bitmap.close(); }
+}
+function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
+  const items = state.items.filter(i => i.shopId === shopId);
+  const oldLinks = editing ? state.visitItems.filter(x => x.visitId === editing.id) : [];
+  const start = draft || {visitDate: editing?.visitDate || localDate(), rating: editing?.rating, impression: editing?.impression, purchases: oldLinks, photos: []};
+  const picked = [...(start.photos || [])];
+  let touched = !!draft, closed = false, shrinking = false, saving = false;
+  const screen = frame(editing ? '訪問を修正' : '訪問を記録', `<p>${safeText(state.shops.find(s => s.id === shopId)?.name)}</p><form id="visit-form" class="stack">
+    <label>日付 *<input name="visitDate" type="date" required value="${safeText(start.visitDate)}"></label>
+    <label>評価<select name="rating">${ratingOptions(start.rating, '選ばない')}</select></label>
+    <label>感想<textarea name="impression">${safeText(start.impression)}</textarea></label>
+    <h2>買った商品</h2><div id="purchases"></div><button type="button" class="secondary" id="add-purchase">買った商品を追加</button>
+    <h2>写真</h2><div id="saved-photos" class="row"></div><div id="photo-previews" class="row"></div>
+    <label>写真を撮る・選ぶ（複数可）<input name="photos" type="file" accept="image/*" multiple></label><div id="photo-state" class="hint"></div>
+    <div id="leave"></div>
+    <div class="actions"><button>保存</button><button type="button" class="secondary" id="cancel">戻る</button>
+    ${deletable(editing) ? '<button type="button" class="secondary" id="delete-visit">訪問を削除</button>' : ''}</div></form>`);
+  const form = $('#visit-form'), box = $('#purchases'), saveButton = form.querySelector('.actions button:not([type=button])');
+  const field = name => form.elements.namedItem(name);
+  const onScreen = () => screen === screenNo;
+  const readPurchases = () => [...box.querySelectorAll('.purchase')].map(node => ({id: node.dataset.id || '', itemId: node.querySelector('.p-item').value,
+    newName: node.querySelector('.p-new').value, price: node.querySelector('.p-price').value, rating: node.querySelector('.p-rating').value, comment: node.querySelector('.p-comment').value}));
+  const keepDraft = () => {
+    if (closed || !onScreen()) return Promise.resolve();
+    touched = true;
+    return DB.saveDraft({shopId, visitId: editing?.id || null, visitDate: field('visitDate').value, rating: field('rating').value,
+      impression: field('impression').value, purchases: readPurchases(), photos: picked}).catch(err => say(`下書きを保存できません: ${err.message}`));
+  };
+  const leave = () => editing || state.shops.some(s => s.id === shopId) ? detail(shopId) : search();
+
+  function addPurchase(p = {}) {
+    const node = document.createElement('div'), link = oldLinks.find(x => x.id === p.id), itemId = items.some(i => i.id === p.itemId) ? p.itemId : '';
+    node.className = 'card purchase';
+    node.dataset.id = link ? link.id : '';
+    node.innerHTML = `<label>商品<select class="p-item"><option value="">新しい商品</option>${items.map(i => `<option value="${i.id}" ${i.id === itemId ? 'selected' : ''}>${safeText(i.name)}</option>`).join('')}</select></label>
+      <label class="new-product" ${itemId ? 'hidden' : ''}>新しい商品名<input class="p-new" value="${safeText(p.newName)}"></label>
+      <div class="grid"><label>値段（円）<input class="p-price" inputmode="numeric" value="${safeText(p.price)}"></label><label>評価<select class="p-rating">${ratingOptions(p.rating, 'なし')}</select></label></div>
+      <label>ひとこと<input class="p-comment" value="${safeText(p.comment)}"></label><button type="button" class="secondary remove">この商品を外す</button>`;
+    const select = node.querySelector('.p-item');
+    select.onchange = () => { node.querySelector('.new-product').hidden = !!select.value; };
+    node.querySelector('.remove').onclick = () => {
+      if (link && !deletable(link)) return say('送信したことがある商品は、PCで削除してください');
+      node.remove();
+      keepDraft();
+    };
+    box.append(node);
+  }
+  function showPicked() {
+    $('#photo-previews').innerHTML = picked.map((p, i) => `<figure class="photo"><img class="thumb" data-photo-preview alt="選んだ写真" src="${imageUrl(p.thumb)}"><button type="button" class="secondary" data-remove-photo="${i}">外す</button></figure>`).join('');
+    $('#photo-previews').querySelectorAll('[data-remove-photo]').forEach(b => {
+      b.onclick = () => {
+        if (shrinking || saving) return say('処理が終わるまでお待ちください');
+        picked.splice(Number(b.dataset.removePhoto), 1);
+        showPicked();
+        $('#photo-state').textContent = `${picked.length}枚を選んでいます`;
+        keepDraft();
+      };
+    });
+  }
+  function showSavedPhotos() {
+    const photos = editing ? state.photos.filter(p => p.visitId === editing.id) : [];
+    const canDelete = p => deletable(p) || p.id === brokenPhotoId;
+    $('#saved-photos').innerHTML = photos.map(p => `<figure class="photo">${p.thumb ? `<img class="thumb" alt="保存済みの写真" src="${imageUrl(p.thumb)}">` : '<span class="hint">表示できない写真</span>'}
+      ${canDelete(p) ? `<button type="button" class="secondary" data-delete-photo="${p.id}">削除</button>` : ''}</figure>`).join('');
+    $('#saved-photos').querySelectorAll('[data-delete-photo]').forEach(b => {
+      b.onclick = async () => {
+        if (!confirm('この写真を端末から削除しますか？')) return;
+        await DB.applyBatch([{table: 'photos', id: b.dataset.deletePhoto, delete: true}]);
+        await refresh();
+        if (onScreen()) showSavedPhotos();
+        say('写真を削除しました');
+      };
+    });
+  }
+
+  (start.purchases || []).forEach(addPurchase);
+  showPicked();
+  showSavedPhotos();
+  form.addEventListener('input', event => { if (event.target !== field('photos')) keepDraft(); });
+  $('#add-purchase').onclick = () => addPurchase();
+  field('photos').onchange = async () => {
+    const files = [...field('photos').files];
+    if (!files.length || shrinking) return;
+    shrinking = saveButton.disabled = field('photos').disabled = true;
+    let failed = 0;
+    for (const [i, file] of files.entries()) {
+      if (closed || !onScreen()) return;
+      $('#photo-state').textContent = `写真を準備しています… ${i + 1}/${files.length}`;
+      try {
+        const photo = await shrinkPhoto(file);
+        if (closed || !onScreen()) return;
+        picked.push(photo);
+        showPicked();
+        await keepDraft();
+      } catch { failed++; }
+    }
+    if (!onScreen()) return;
+    shrinking = saveButton.disabled = field('photos').disabled = false;
+    field('photos').value = '';
+    $('#photo-state').textContent = `${picked.length}枚を選んでいます${failed ? `（${failed}枚は読み込めませんでした。選び直してください）` : ''}`;
+  };
+  $('#cancel').onclick = () => {
+    if (!touched) { closed = true; return leave(); }
+    $('#leave').innerHTML = `<div class="warning"><b>書きかけの内容をどうしますか？</b><div class="actions"><button type="button" id="draft-keep">残して戻る</button><button type="button" id="draft-discard" class="secondary">捨てて戻る</button></div></div>`;
+    $('#leave').scrollIntoView({block: 'center'});
+    $('#draft-keep').onclick = async () => {
+      if (shrinking) return say('写真の準備が終わるまでお待ちください');
+      await keepDraft();
+      closed = true;
+      leave();
+    };
+    $('#draft-discard').onclick = async () => { closed = true; await DB.clearDraft(); leave(); };
+  };
+  $('#delete-visit')?.addEventListener('click', async () => {
+    const photos = state.photos.filter(x => x.visitId === editing.id), links = state.visitItems.filter(x => x.visitId === editing.id);
+    if ([...photos, ...links].some(x => !deletable(x))) return say('送信したことがある内容を含むため、PCで削除してください');
+    if (!confirm('この訪問を、写真も含めて端末から削除しますか？')) return;
+    closed = true;
+    await DB.applyBatch([...links.map(x => ({table: 'visitItems', id: x.id, delete: true})), ...photos.map(x => ({table: 'photos', id: x.id, delete: true})), {table: 'visits', id: editing.id, delete: true}]);
+    await DB.clearDraft();
+    await showSaved(shopId, '削除しました');
+  });
+
+  onSubmit(form, async () => {
+    if (shrinking) return say('写真の準備が終わるまでお待ちください');
+    if (!field('visitDate').value) throw Error('日付を入れてください');
+    saving = saveButton.disabled = true;
+    try {
+      const now = iso(), device = await DB.deviceId(), changes = [];
+      const values = {visitDate: field('visitDate').value, rating: field('rating').value ? Number(field('rating').value) : null, impression: field('impression').value.trim()};
+      const visit = {...values, shopId, ...await meta(editing)};
+      check('visits', visit);
+      if (!same(editing, values, Object.keys(values))) changes.push({table: 'visits', row: visit});
+      const keptLinks = new Set(), added = new Map();
+      for (const p of readPurchases()) {
+        const link = oldLinks.find(x => x.id === p.id), name = p.newName.trim();
+        if (link) keptLinks.add(link.id);
+        if (!p.itemId && !name) {
+          if (link || p.price.trim() || p.rating || p.comment.trim()) throw Error('買った商品の商品名を入れてください');
+          continue;
+        }
+        const price = parsePrice(p.price, p.itemId ? items.find(i => i.id === p.itemId).name : name);
+        let itemId = p.itemId;
+        if (!itemId) {      // 同じ名前の商品があれば、それを使う
+          itemId = items.find(i => normalizeSearch(i.name) === normalizeSearch(name))?.id || added.get(normalizeSearch(name));
+          if (!itemId) {
+            const item = {name, shopId, price, memo: '', ...await meta()};
+            check('items', item);
+            changes.push({table: 'items', row: item});
+            added.set(normalizeSearch(name), itemId = item.id);
+          }
+        }
+        const linkValues = {itemId, price, rating: p.rating ? Number(p.rating) : null, comment: p.comment.trim()};
+        if (same(link, linkValues, Object.keys(linkValues))) continue;
+        const {createdAt, ...info} = await meta(link);
+        const row = {...linkValues, visitId: visit.id, ...info};
+        check('visitItems', row);
+        changes.push({table: 'visitItems', row});
+      }
+      for (const link of oldLinks) if (!keptLinks.has(link.id) && deletable(link)) changes.push({table: 'visitItems', id: link.id, delete: true});
+      for (const p of picked) {
+        const id = uuid(), row = {id, visitId: visit.id, itemId: null, fileName: `${id}.jpg`, width: p.width, height: p.height, createdAt: now,
+          pending: true, everShared: false, localNew: true, thumb: p.thumb, fullImage: p.fullImage};
+        check('photos', row);
+        changes.push({table: 'photos', row});
+      }
+      if (changes.length) await DB.applyBatch(changes);
+      closed = true;
+      await DB.clearDraft();
+      await showSaved(shopId, '保存しました');
+    } finally { saving = saveButton.disabled = false; }
+  });
+}
+
+// ---------- 送信 ----------
+async function transfer() {
+  const screen = frame('送信と読み込み', `<h2>記録を送る</h2><div id="send-state" class="card">準備しています…</div>
+    <p class="hint">「送る」を押し、次の画面で「NASへ送る」を選んでください。</p>
+    <div class="actions"><button id="send" disabled>送る</button><button id="save-file" class="secondary" disabled>ファイルに保存（予備）</button></div>
+    <h2>最新データを読み込む</h2><p>PCが作った sweets-export.zip を選んでください。</p>
+    <label class="button secondary">ファイルを選ぶ<input id="import-file" type="file" accept=".zip,application/zip" hidden></label>
+    <div id="import-state" class="hint"></div><button class="secondary top-gap" id="home">検索へ戻る</button>`);
+  $('#home').onclick = search;
+  $('#send').onclick = sendNext;
+  $('#save-file').onclick = downloadNext;
+  $('#import-file').onchange = async () => {
+    const input = $('#import-file'), file = input.files[0];
+    if (!file) return;
+    input.disabled = true;
+    try { await importZip(file, screen); } finally { input.disabled = false; input.value = ''; }
+  };
+  await prepareSend(screen);
+}
+async function prepareSend(screen) {
+  prepared = []; part = 0; allSent = false;
+  showSendButtons();
+  let message, broken = null;
+  try {
+    await refresh();
+    const files = await buildZips();
+    if (files.length) {     // 「送る」を押したらすぐ共有できるように、印は先に付けておく
+      await DB.markRecordsShared(Object.fromEntries(Object.entries(state).map(([table, rows]) => [table, rows.filter(r => r.pending).map(r => r.id)])));
+      await refresh();
+    }
+    if (screen !== screenNo) return;
+    prepared = files;
+    const count = Object.values(state).flat().filter(r => r.pending).length;
+    message = files.length ? `${count}件の記録を送る準備ができました。${files.length > 1 ? `写真が多いため、${files.length}回に分けて送ります。` : ''}` : '未確認の記録はありません。';
+  } catch (err) { message = `送る準備ができません: ${err.message}`; broken = err.row ? err : null; }
+  if (screen !== screenNo) return;
+  $('#send-state').textContent = message;
+  if (broken) {
+    $('#send-state').insertAdjacentHTML('beforeend', '<div class="actions"><button id="fix-record">この記録を開く</button></div>');
+    $('#fix-record').onclick = () => openBroken(broken);
+  }
+  showSendButtons();
+}
+function openBroken({table, row}) {
+  if (table === 'shops') return shopForm(row);
+  if (table === 'items') return itemForm(row.shopId, row);
+  const visit = table === 'visits' ? row : state.visits.find(v => v.id === row.visitId);
+  if (!visit) return say('訪問の記録が見つかりません');
+  return openVisit(visit.shopId, visit.id, table === 'photos' ? row.id : null);
+}
+function showSendButtons() {
+  if (!$('#send')) return;
+  const many = prepared.length > 1 ? `${part + 1}/${prepared.length}を` : '';
+  $('#send').disabled = $('#save-file').disabled = !prepared.length;
+  $('#send').textContent = `${allSent ? 'もう一度' : ''}${many}送る`;
+  $('#save-file').textContent = `${many}ファイルに保存（予備）`;
+}
+function nextPart() {
+  if (part + 1 < prepared.length) part++;
+  else { part = 0; allSent = true; }
+  showSendButtons();
+}
+async function buildZips() {
+  const pending = Object.fromEntries(Object.entries(state).map(([table, rows]) => [table, rows.filter(r => r.pending)]));
+  if (Object.values(pending).every(rows => !rows.length)) return [];
+  for (const [table, rows] of Object.entries(pending)) for (const row of rows) check(table, row);
+  for (const photo of pending.photos) {
+    const b = photo.fullImage instanceof ArrayBuffer ? new Uint8Array(photo.fullImage) : [];
+    if (b[0] !== 0xff || b[1] !== 0xd8 || b[b.length - 2] !== 0xff || b[b.length - 1] !== 0xd9)
+      throw Object.assign(Error(`${recordLabel('photos', photo)}が壊れています。開いて削除し、選び直してください`), {table: 'photos', row: photo});
+  }
+  const device = await DB.deviceId(), counter = Number(await DB.getMeta('zipCounter') || 0) + 1, now = new Date();
+  await DB.setMeta('zipCounter', counter);
+  const pad = (n, size = 2) => String(n).padStart(size, '0');
+  const stamp = `${localDate(now).replaceAll('-', '')}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}${pad(now.getMilliseconds(), 3)}`;
+  const files = [];
+  // 文字の記録はどのZIPにも全件入れる。届く順番が入れ替わっても、PCで参照先が見つかるようにするため
+  for (const [i, photos] of splitPhotos(pending.photos, 30).entries()) {
+    const data = {appId: APP_ID, schemaVersion: SCHEMA_VERSION, deviceId: device, createdAt: iso()};
+    for (const table of ['shops', 'items', 'visits', 'visitItems']) data[table] = pending[table].map(withoutLocal);
+    data.photos = photos.map(withoutLocal);
+    validateData(data, 'send');
+    const zip = await makeZip([['data.json', new TextEncoder().encode(JSON.stringify(data))], ...photos.map(p => [`photos/${p.id}.jpg`, new Uint8Array(p.fullImage)])]);
+    files.push(new File([zip], `sweets-mobile-${device.slice(0, 8)}-${stamp}-${counter}-${i + 1}.zip`, {type: 'application/zip'}));
+  }
+  return files;
+}
+let sharing = false;
+function sendNext() {
+  const file = prepared[part];
+  if (!file || sharing) return;
+  if (!navigator.share || !navigator.canShare?.({files: [file]})) return say('この端末では共有メニューを使えません。「ファイルに保存」を使ってください');
+  sharing = true;
+  // 押した直後に呼ぶ（間が空くとSafariに拒否される）。title を付けるとZIPではなく文字ファイルが送られるので、files だけを渡す
+  navigator.share({files: [file]}).then(() => {
+    nextPart();
+    say('送る操作が終わりました。PCに届いたかは、最新データを読み込むと確認できます');
+  }, err => say(err.name === 'AbortError' ? '送るのをやめました' : `送れませんでした: ${err.message}`)).finally(() => { sharing = false; });
+}
+function downloadNext() {
+  const file = prepared[part];
+  if (!file) return;
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  nextPart();
+}
+
+// ---------- 読み込み ----------
+async function importZip(file, screen) {
+  const show = text => { if (screen === screenNo) $('#import-state').textContent = text; };
+  show('ファイルを調べています…');
+  try {
+    const entries = await readZip(file), raw = entries.get('data.json');
+    if (!raw) throw Error('PCが作った sweets-export.zip ではありません');
+    let data;
+    try { data = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(raw)); } catch { throw Error('ファイルの中身を読めません'); }
+    validateData(data, 'export');
+    const thumbs = new Map();
+    for (const [name, bytes] of entries) {
+      const id = /^thumbs\/([0-9a-f-]{36})\.jpg$/.exec(name)?.[1];
+      if (id && bytes[0] === 0xff && bytes[1] === 0xd8) thumbs.set(id, bytes.slice().buffer);
+    }
+    // 読み取り・突き合わせ・書き込みを1つのトランザクションで行い、途中で保存された記録を消さない
+    const result = await DB.readwriteSync((local, saved) => {
+      if (saved.lastExportedAt && timeMs(data.exportedAt) < timeMs(saved.lastExportedAt)) throw Error('前回読み込んだデータより古いファイルです');
+      const merged = mergeRecords(local, data, data.deletedIds, new Set(thumbs.keys()));
+      for (const photo of merged.data.photos) {
+        if (!thumbs.has(photo.id)) continue;
+        photo.thumb = thumbs.get(photo.id);
+        if (!photo.pending) delete photo.fullImage;      // PCに写真があると確かめられたので、大きい写真を消す
+      }
+      const pending = Object.values(merged.data).flat().filter(r => r.pending).length;
+      return {data: merged.data, meta: {lastExportedAt: data.exportedAt}, value: {...merged.stats, pending}};
+    });
+    await refresh();
+    show([`PCで確認できた ${result.confirmed}件、新しく受け取った ${result.received}件、まだ未確認 ${result.pending}件。`,
+      result.deleted && `PCで消されたため端末からも消した ${result.deleted}件。`,
+      result.keptLocal && `端末の内容を残した ${result.keptLocal}件。`,
+      result.missingFromPc && `PCに見つからない（端末には残した） ${result.missingFromPc}件。`,
+      result.missingThumb && `PCで写真を確認できないため、大きい写真を残した ${result.missingThumb}件。`].filter(Boolean).join(' '));
+    if (screen === screenNo) await prepareSend(screen);
+    say('最新データを読み込みました');
+  } catch (err) { show(`読み込みませんでした: ${err.message}`); }
+}
+
+// ---------- 設定と起動 ----------
+async function settings() {
+  const device = await DB.deviceId(), estimate = await navigator.storage?.estimate?.(), persisted = await navigator.storage?.persisted?.();
+  frame('設定', `<div class="card stack"><div>版番号: ${APP_VERSION}</div><div>端末ID: ${device.slice(0, 8)}</div>
+    <div>使っている容量の目安: ${estimate ? `${Math.round((estimate.usage || 0) / 1048576)} MB` : '取得できません'}</div>
+    <div>記録を消さない設定: ${persisted ? '許可されています' : '許可されていません'}</div><button id="back">検索へ戻る</button></div>`);
+  $('#back').onclick = search;
+}
+async function startOffline() {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    const registration = await navigator.serviceWorker.register('./sw.js', {updateViaCache: 'none'});
+    const showUpdate = () => { $('#update').hidden = false; };
+    if (registration.waiting && navigator.serviceWorker.controller) showUpdate();
+    registration.addEventListener('updatefound', () => {
+      const worker = registration.installing;
+      worker?.addEventListener('statechange', () => { if (worker.state === 'installed' && navigator.serviceWorker.controller) showUpdate(); });
+    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) registration.update().catch(() => {}); });
+    $('#update-now').onclick = () => {
+      navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), {once: true});
+      registration.waiting?.postMessage('SKIP_WAITING');
+    };
+  } catch { say('圏外で開くための準備ができませんでした。記録はこのまま使えます'); }
+}
+async function start() {
+  try {
+    await DB.deviceId();
+    if (!matchMedia('(display-mode: standalone)').matches && !navigator.standalone)
+      view.insertAdjacentHTML('beforebegin', '<div class="warning outside">ホーム画面に追加し、必ずそのアイコンから開いてください。ここで入れた記録は、アイコンから開いた画面には出ません。</div>');
+    await search();
+    $('#settings-open').onclick = settings;
+  } catch (err) {
+    frame('保存を開始できません', `<div class="warning">端末の保存領域を開けませんでした。記録は保存されていません。<br>${safeText(err.message)}</div>`);
+    return;
+  }
+  try { await navigator.storage?.persist?.(); } catch { /* 許可されなくても使える */ }
+  await startOffline();
+}
+start();
