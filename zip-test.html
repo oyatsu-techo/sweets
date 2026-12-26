@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>スイーツ記録 ZIP送信テスト</title>
+<style>
+  body { font-family: -apple-system, "Hiragino Sans", "Yu Gothic UI", sans-serif; margin: 0; padding: 16px; background: #faf7f2; color: #333; font-size: 17px; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  section { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  h2 { font-size: 16px; margin: 0 0 10px; color: #8a5a2b; }
+  label { display: block; margin: 8px 0 4px; font-size: 15px; }
+  input[type=text], input[type=number], textarea { width: 100%; box-sizing: border-box; font-size: 17px; padding: 8px; border: 1px solid #ccc; border-radius: 8px; }
+  button { display: block; width: 100%; font-size: 18px; padding: 14px; margin: 10px 0 0; border: none; border-radius: 10px; background: #b5763a; color: #fff; }
+  button.sub { background: #6b7d8c; }
+  button:disabled { background: #ccc; }
+  #thumbs img { width: 72px; height: 72px; object-fit: cover; margin: 4px; border-radius: 6px; }
+  #log { font-family: Menlo, Consolas, monospace; font-size: 13px; white-space: pre-wrap; background: #f3f3f3; padding: 8px; border-radius: 8px; }
+  .ok { color: #2e7d32; } .ng { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>スイーツ記録 ZIP送信テスト</h1>
+
+<section>
+  <h2>1. テスト用の記録</h2>
+  <label>店名</label><input type="text" id="shop" value="テスト洋菓子店">
+  <label>商品名</label><input type="text" id="item" value="いちごショート">
+  <label>値段（円）</label><input type="number" id="price" value="480">
+  <label>感想</label><textarea id="memo" rows="2">ZIP送信テストです</textarea>
+</section>
+
+<section>
+  <h2>2. 写真（1〜3枚）</h2>
+  <input type="file" id="photos" accept="image/*" multiple>
+  <div id="thumbs"></div>
+  <div style="font-size:13px;color:#777">長い辺を1600pxに縮小し、JPEGで保存します。</div>
+</section>
+
+<section>
+  <h2>3. ZIPを作って送る</h2>
+  <button id="btnMake">ZIPを作る</button>
+  <button id="btnShare" disabled>共有メニューで送る</button>
+  <button id="btnSave" class="sub" disabled>ファイルとして保存（予備）</button>
+  <div id="result" style="margin-top:8px"></div>
+</section>
+
+<section>
+  <h2>動作情報</h2>
+  <div id="log"></div>
+</section>
+
+<script>
+(function () {
+  'use strict';
+  var logEl = document.getElementById('log');
+  function log(msg, cls) {
+    var line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = msg;
+    logEl.appendChild(line);
+  }
+
+  // ---- 環境チェック ----
+  log('画面バージョン: 2026-12-12 v1');
+  log('安全な接続(HTTPS): ' + (window.isSecureContext ? 'はい' : 'いいえ'), window.isSecureContext ? 'ok' : 'ng');
+  log('共有メニュー(navigator.share): ' + (navigator.share ? 'あり' : 'なし'), navigator.share ? 'ok' : 'ng');
+  log('ファイル共有(canShare): ' + (navigator.canShare ? 'あり' : 'なし'), navigator.canShare ? 'ok' : 'ng');
+  log('端末: ' + navigator.userAgent);
+
+  // ---- CRC32 ----
+  var crcTable = (function () {
+    var t = [], c, n, k;
+    for (n = 0; n < 256; n++) {
+      c = n;
+      for (k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  function crc32(bytes) {
+    var c = 0xFFFFFFFF;
+    for (var i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function utf8(str) {
+    if (window.TextEncoder) return new TextEncoder().encode(str);
+    var s = unescape(encodeURIComponent(str)), a = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) a[i] = s.charCodeAt(i);
+    return a;
+  }
+
+  // ---- 無圧縮ZIP（STORE）作成。JPEGは圧縮しても小さくならないので無圧縮で十分 ----
+  function makeZip(files) { // files: [{name, data(Uint8Array)}]
+    var parts = [], central = [], offset = 0;
+    var now = new Date();
+    var dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    var dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    files.forEach(function (f) {
+      var nameBytes = utf8(f.name), crc = crc32(f.data), size = f.data.length;
+      var h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); // UTF-8ファイル名
+      h.setUint16(8, 0, true); h.setUint16(10, dosTime, true); h.setUint16(12, dosDate, true);
+      h.setUint32(14, crc, true); h.setUint32(18, size, true); h.setUint32(22, size, true);
+      h.setUint16(26, nameBytes.length, true); h.setUint16(28, 0, true);
+      parts.push(new Uint8Array(h.buffer), nameBytes, f.data);
+      var c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+      c.setUint16(10, 0, true); c.setUint16(12, dosTime, true); c.setUint16(14, dosDate, true);
+      c.setUint32(16, crc, true); c.setUint32(20, size, true); c.setUint32(24, size, true);
+      c.setUint16(28, nameBytes.length, true); c.setUint16(30, 0, true); c.setUint16(32, 0, true);
+      c.setUint16(34, 0, true); c.setUint16(36, 0, true); c.setUint32(38, 0, true); c.setUint32(42, offset, true);
+      central.push(new Uint8Array(c.buffer), nameBytes);
+      offset += 30 + nameBytes.length + size;
+    });
+    var centralSize = 0;
+    central.forEach(function (p) { centralSize += p.length; });
+    var e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+    e.setUint32(12, centralSize, true); e.setUint32(16, offset, true);
+    return new Blob(parts.concat(central, [new Uint8Array(e.buffer)]), { type: 'application/zip' });
+  }
+
+  // ---- 写真の縮小 ----
+  function readAsArrayBuffer(blob) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(new Uint8Array(r.result)); };
+      r.onerror = function () { reject(r.error); };
+      r.readAsArrayBuffer(blob);
+    });
+  }
+  function resizePhoto(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file), img = new Image();
+      img.onload = function () {
+        var max = 1600, w = img.naturalWidth, h = img.naturalHeight, scale = Math.min(1, max / Math.max(w, h));
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        canvas.toBlob(function (b) {
+          if (!b) { reject(new Error('JPEG変換に失敗')); return; }
+          resolve({ blob: b, width: canvas.width, height: canvas.height, original: file.size });
+        }, 'image/jpeg', 0.85);
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('画像を読めません: ' + file.name)); };
+      img.src = url;
+    });
+  }
+
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    var b = new Uint8Array(16); crypto.getRandomValues(b);
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    var h = Array.prototype.map.call(b, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+  function pad(n) { return ('0' + n).slice(-2); }
+  function stamp(d) { return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()); }
+
+  // ---- 画面操作 ----
+  var photosEl = document.getElementById('photos'), thumbs = document.getElementById('thumbs');
+  var btnMake = document.getElementById('btnMake'), btnShare = document.getElementById('btnShare'), btnSave = document.getElementById('btnSave');
+  var resultEl = document.getElementById('result');
+  var zipFile = null;
+
+  photosEl.addEventListener('change', function () {
+    thumbs.innerHTML = '';
+    Array.prototype.forEach.call(photosEl.files, function (f) {
+      var img = document.createElement('img'); img.src = URL.createObjectURL(f); thumbs.appendChild(img);
+    });
+    zipFile = null; btnShare.disabled = true; btnSave.disabled = true; resultEl.textContent = '';
+  });
+
+  btnMake.addEventListener('click', function () {
+    var files = Array.prototype.slice.call(photosEl.files || [], 0, 3);
+    if (files.length === 0) { alert('写真を1枚以上選んでください'); return; }
+    btnMake.disabled = true; resultEl.textContent = '作成中…';
+    var now = new Date(), shopId = uuid(), itemId = uuid(), visitId = uuid();
+    Promise.all(files.map(resizePhoto)).then(function (photos) {
+      return Promise.all(photos.map(function (p) { return readAsArrayBuffer(p.blob); })).then(function (datas) {
+        var photoEntries = datas.map(function (d, i) {
+          var id = uuid();
+          log('写真' + (i + 1) + ': ' + Math.round(photos[i].original / 1024) + 'KB → ' + Math.round(d.length / 1024) + 'KB (' + photos[i].width + 'x' + photos[i].height + ')');
+          return { id: id, file: 'photos/' + id + '.jpg', data: d };
+        });
+        var pkg = {
+          appId: 'sweets-shop',
+          schemaVersion: 1,
+          test: true,
+          createdAt: now.toISOString(),
+          deviceInfo: navigator.userAgent,
+          shops: [{ id: shopId, name: document.getElementById('shop').value }],
+          items: [{ id: itemId, shopId: shopId, name: document.getElementById('item').value, price: Number(document.getElementById('price').value) || null }],
+          visits: [{ id: visitId, shopId: shopId, date: now.toISOString().slice(0, 10), itemIds: [itemId], memo: document.getElementById('memo').value,
+            photos: photoEntries.map(function (p) { return { id: p.id, file: p.file }; }) }]
+        };
+        var zipEntries = [{ name: 'data.json', data: utf8(JSON.stringify(pkg, null, 2)) }].concat(photoEntries.map(function (p) { return { name: p.file, data: p.data }; }));
+        var blob = makeZip(zipEntries), name = 'sweets-mobile-' + stamp(now) + '.zip';
+        try { zipFile = new File([blob], name, { type: 'application/zip' }); }
+        catch (e) { zipFile = blob; zipFile.name = name; }
+        resultEl.innerHTML = '';
+        var s = document.createElement('span'); s.className = 'ok';
+        s.textContent = '作成しました: ' + name + '（' + Math.round(blob.size / 1024) + 'KB）';
+        resultEl.appendChild(s);
+        log('ZIP作成OK: ' + name + ' ' + blob.size + 'バイト', 'ok');
+        var canShareFile = false;
+        try { canShareFile = !!(navigator.canShare && navigator.canShare({ files: [zipFile] })); } catch (e) { canShareFile = false; }
+        log('このZIPを共有メニューに渡せるか: ' + (canShareFile ? 'はい' : 'いいえ'), canShareFile ? 'ok' : 'ng');
+        btnShare.disabled = !canShareFile; btnSave.disabled = false;
+      });
+    }).catch(function (e) {
+      resultEl.textContent = '失敗: ' + e.message; log('エラー: ' + e.message, 'ng');
+    }).then(function () { btnMake.disabled = false; });
+  });
+
+  btnShare.addEventListener('click', function () {
+    navigator.share({ files: [zipFile], title: zipFile.name }).then(function () {
+      log('共有メニュー: 完了', 'ok');
+    }).catch(function (e) { log('共有メニュー: ' + e.name + ' ' + e.message, 'ng'); });
+  });
+
+  btnSave.addEventListener('click', function () {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(zipFile); a.download = zipFile.name;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    log('ファイル保存を開始しました（ダウンロード）');
+  });
+})();
+</script>
+</body>
+</html>
