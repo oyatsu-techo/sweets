@@ -340,10 +340,10 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
     $('#photo-previews').innerHTML = picked.map((p, i) => `<figure class="photo"><img class="thumb" data-photo-preview alt="選んだ写真" src="${imageUrl(p.thumb)}"><button type="button" class="secondary" data-remove-photo="${i}">外す</button></figure>`).join('');
     $('#photo-previews').querySelectorAll('[data-remove-photo]').forEach(b => {
       b.onclick = () => {
-        if (shrinking || saving) return say('処理が終わるまでお待ちください');
+        if (saving) return;
         picked.splice(Number(b.dataset.removePhoto), 1);
         showPicked();
-        $('#photo-state').textContent = `${picked.length}枚を選んでいます`;
+        if (!shrinking) $('#photo-state').textContent = `${picked.length}枚を選んでいます`;
         keepDraft();
       };
     });
@@ -467,7 +467,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
 async function transfer() {
   const screen = frame('送信と読み込み', `<h2>記録を送る</h2><div id="send-state" class="card">準備しています…</div>
     <p class="hint">「送る」を押し、次の画面で「NASへ送る」を選んでください。</p>
-    <div class="actions"><button id="send" disabled>送る</button><button id="save-file" class="secondary" disabled>ファイルに保存（予備）</button></div>
+    <div class="actions"><button id="send" disabled>送る</button><button id="save-file" class="secondary" disabled>ファイルに保存（予備）</button></div><div id="send-check"></div>
     <h2>最新データを読み込む</h2><p>PCが作った sweets-export.zip を選んでください。</p>
     <label class="button secondary">ファイルを選ぶ<input id="import-file" type="file" accept=".zip,application/zip" hidden></label>
     <div id="import-state" class="hint"></div><button class="secondary top-gap" id="home">検索へ戻る</button>`);
@@ -515,6 +515,7 @@ function openBroken({table, row}) {
 }
 function showSendButtons() {
   if (!$('#send')) return;
+  $('#send-check').innerHTML = '';
   const many = prepared.length > 1 ? `${part + 1}/${prepared.length}を` : '';
   $('#send').disabled = $('#save-file').disabled = !prepared.length;
   $('#send').textContent = `${allSent ? 'もう一度' : ''}${many}送る`;
@@ -551,6 +552,14 @@ async function buildZips() {
   return files;
 }
 let sharing = false;
+// iPhoneはショートカットで送れたときも「取り消し」を返すことがあるので、決めつけずに本人に聞く
+function askSent(file) {
+  if (!$('#send-check') || prepared[part] !== file) return;
+  $('#send-check').innerHTML = `<div class="warning"><b>「ファイルをアップロードしました」と出ましたか？</b><div class="actions">
+    <button id="sent-yes">出た</button><button id="sent-no" class="secondary">出ていない</button></div></div>`;
+  $('#sent-yes').onclick = () => { nextPart(); say(allSent ? '送信は終わりです。PCに入ったかは、最新データを読み込むと確認できます' : '続けて、次の分を送ってください'); };
+  $('#sent-no').onclick = () => { $('#send-check').innerHTML = ''; say('もう一度「送る」を押してください。二重に届いても問題ありません'); };
+}
 function sendNext() {
   const file = prepared[part];
   if (!file || sharing) return;
@@ -560,7 +569,7 @@ function sendNext() {
   navigator.share({files: [file]}).then(() => {
     nextPart();
     say('送る操作が終わりました。PCに届いたかは、最新データを読み込むと確認できます');
-  }, err => say(err.name === 'AbortError' ? '送るのをやめました' : `送れませんでした: ${err.message}`)).finally(() => { sharing = false; });
+  }, err => err.name === 'AbortError' ? askSent(file) : say(`送れませんでした: ${err.message}`)).finally(() => { sharing = false; });
 }
 function downloadNext() {
   const file = prepared[part];
