@@ -137,7 +137,8 @@ function detail(id) {
     return `<article class="card"><b>${safeText(v.visitDate)}</b> <span class="stars">${stars(v.rating)}</span><p class="text">${safeText(v.impression || '')}</p>
       ${bought}${photos}<button class="secondary" data-visit="${v.id}">訪問を修正</button></article>`;
   }).join('');
-  view.insertAdjacentHTML('beforeend', `<p>${shop.isClosed ? '<span class="error">閉店</span>　' : ''}${safeText([shop.address, shop.phone].filter(Boolean).join('　'))}</p>
+  const shopPhoto = visits.map(v => state.photos.find(p => p.visitId === v.id && !p.itemId && p.thumb)).find(Boolean);
+  view.insertAdjacentHTML('beforeend', `${shopPhoto ? `<img class="shop-photo" alt="お店の写真" src="${imageUrl(shopPhoto.thumb)}">` : ''}<p>${shop.isClosed ? '<span class="error">閉店</span>　' : ''}${safeText([shop.address, shop.phone].filter(Boolean).join('　'))}</p>
     ${shop.memo ? `<p class="text">${safeText(shop.memo)}</p>` : ''}
     <div class="actions"><button id="add-visit">この店に訪問を追加</button><button class="secondary" id="edit-shop">店を修正</button></div>
     <h2>訪問</h2>${visitHtml || '<p>訪問記録はまだありません</p>'}
@@ -161,6 +162,52 @@ async function meta(existing) {     // 新規・修正で共通の管理項目
     pending: true, everShared: existing?.everShared || false, localNew: existing?.localNew ?? true};
 }
 
+// ---------- 店と商品の画面の写真 ----------
+// 写真は必ず訪問に付くので、選んだ日の訪問に付ける（なければ作る）
+const photoField = (label, dateLabel) => `<div class="row" id="form-saved"></div><div class="row" id="form-picked"></div>
+    <label>${label}<input id="form-photos" type="file" accept="image/*" multiple></label><div class="hint" id="form-photo-state"></div>
+    <div id="form-date" hidden><label>${dateLabel}<input name="visitDate" type="date" value="${localDate()}"></label><p class="hint">この日の訪問に写真を付けます。訪問がまだなければ、自動で作ります。</p></div>`;
+function bindPhotoField(form, saved) {
+  const picked = [], screen = screenNo, input = $('#form-photos'), saveButton = form.querySelector('.actions button:not([type=button])');
+  let shrinking = false;
+  $('#form-saved').innerHTML = saved.filter(p => p.thumb).map(p => `<img class="thumb" alt="保存済みの写真" src="${imageUrl(p.thumb)}">`).join('');
+  const show = (failed = 0) => {
+    $('#form-picked').innerHTML = picked.map((p, i) => `<figure class="photo"><img class="thumb" alt="選んだ写真" src="${p.url}"><button type="button" class="secondary" data-form-photo="${i}">外す</button></figure>`).join('');
+    $('#form-picked').querySelectorAll('[data-form-photo]').forEach(b => { b.onclick = () => { if (saveButton.disabled) return; picked.splice(Number(b.dataset.formPhoto), 1); show(); }; });
+    $('#form-date').hidden = !picked.length;
+    if (!shrinking) $('#form-photo-state').textContent = `${picked.length}枚を選んでいます${failed ? `（${failed}枚は読み込めませんでした。選び直してください）` : ''}`;
+  };
+  input.onchange = async () => {
+    const files = [...input.files];
+    if (!files.length || shrinking) return;
+    shrinking = saveButton.disabled = input.disabled = true;
+    let failed = 0;
+    for (const [i, file] of files.entries()) {
+      $('#form-photo-state').textContent = `写真を準備しています… ${i + 1}/${files.length}`;
+      let photo = null;
+      try { photo = await shrinkPhoto(file); } catch { failed++; }
+      if (screen !== screenNo) return;
+      if (photo) picked.push({...photo, url: imageUrl(photo.thumb)});
+      show();
+    }
+    shrinking = saveButton.disabled = input.disabled = false;
+    input.value = '';
+    show(failed);
+  };
+  return {picked, busy: () => shrinking, canLeave: () => !(picked.length || shrinking) || confirm('選んだ写真を保存せずに戻りますか？')};
+}
+async function visitForPhotos(changes, shopId, visitDate, itemId = null) {
+  if (!visitDate) throw Error('写真の日付を入れてください');
+  const visits = state.visits.filter(v => v.shopId === shopId && v.visitDate === visitDate);
+  const found = visits.find(v => itemId && state.visitItems.some(x => x.visitId === v.id && x.itemId === itemId)) || visits[0];
+  if (found) return found;
+  const visit = {shopId, visitDate, rating: null, impression: '', ...await meta()};
+  check('visits', visit);
+  changes.push({table: 'visits', row: visit});
+  return visit;
+}
+const isShopPhoto = (photo, shopId) => !photo.itemId && state.visits.some(v => v.id === photo.visitId && v.shopId === shopId);
+
 // ---------- 店 ----------
 function similarName(a, b) {
   a = normalizeSearch(a); b = normalizeSearch(b);
@@ -183,11 +230,14 @@ function shopForm(existing) {
     <label>電話番号<input name="phone" inputmode="tel" value="${safeText(existing?.phone)}"></label>
     <label>メモ<textarea name="memo">${safeText(existing?.memo)}</textarea></label>
     <label class="check"><input name="isClosed" type="checkbox" ${existing?.isClosed ? 'checked' : ''}> 閉店した</label>
+    ${photoField('お店の外観などの写真を撮る・選ぶ（複数可）', '写真を撮った日')}
     <div id="duplicates"></div>
     <div class="actions"><button>保存</button><button type="button" class="secondary" id="cancel">戻る</button>
     ${deletable(existing) ? '<button type="button" class="secondary" id="delete">端末から削除</button>' : ''}</div></form>`);
   let confirmed = false;
-  $('#cancel').onclick = () => existing ? detail(existing.id) : search();
+  const form = $('#shop-form'), saveButton = form.querySelector('.actions button:not([type=button])');
+  const photos = bindPhotoField(form, existing ? state.photos.filter(p => isShopPhoto(p, existing.id)) : []);
+  $('#cancel').onclick = () => { if (photos.canLeave()) existing ? detail(existing.id) : search(); };
   $('#delete')?.addEventListener('click', async () => {
     if (state.items.some(i => i.shopId === existing.id) || state.visits.some(v => v.shopId === existing.id)) return say('この店には商品か訪問の記録があるため、削除できません');
     if (!confirm(`「${existing.name}」を端末から削除しますか？`)) return;
@@ -195,7 +245,8 @@ function shopForm(existing) {
     await search();
     say('削除しました');
   });
-  onSubmit($('#shop-form'), async () => {
+  onSubmit(form, async () => {
+    if (photos.busy()) return say('写真の準備が終わるまでお待ちください');
     const f = new FormData($('#shop-form')), text = key => String(f.get(key) || '').trim();
     const values = {name: text('name'), reading: text('reading'), address: text('address'), phone: text('phone'), memo: text('memo'), isClosed: f.has('isClosed') ? 1 : 0};
     if (!values.name) throw Error('店名を入れてください');
@@ -205,17 +256,28 @@ function shopForm(existing) {
       if (duplicates.length) {
         $('#duplicates').innerHTML = `<div class="warning"><b>登録済みではありませんか？</b><div class="actions">${duplicates.map(s =>
           `<button type="button" class="secondary" data-open="${s.id}">${safeText(s.name)}を開く</button>`).join('')}<button type="button" id="continue">そのまま登録</button></div></div>`;
-        $('#duplicates').querySelectorAll('[data-open]').forEach(b => { b.onclick = () => detail(b.dataset.open); });
+        $('#duplicates').querySelectorAll('[data-open]').forEach(b => { b.onclick = () => { if (photos.canLeave()) detail(b.dataset.open); }; });
         $('#continue').onclick = () => { confirmed = true; $('#shop-form').requestSubmit(); };
         $('#duplicates').scrollIntoView({block: 'center'});
         return;
       }
     }
-    if (existing && same(existing, values, Object.keys(values))) return detail(existing.id);
-    const row = {...values, ...await meta(existing)};
-    check('shops', row);
-    await DB.saveRecord('shops', row);
-    await showSaved(row.id, '保存しました');
+    const changes = [];
+    let shopId = existing?.id;
+    if (!existing || !same(existing, values, Object.keys(values))) {
+      const row = {...values, ...await meta(existing)};
+      check('shops', row);
+      changes.push({table: 'shops', row});
+      shopId = row.id;
+    }
+    if (photos.picked.length) {
+      const visit = await visitForPhotos(changes, shopId, f.get('visitDate'));
+      for (const p of photos.picked) changes.push({table: 'photos', row: photoRow(p, visit.id, null)});
+    }
+    if (!changes.length) return detail(shopId);
+    saveButton.disabled = true;
+    try { await DB.applyBatch(changes); } finally { saveButton.disabled = false; }
+    await showSaved(shopId, '保存しました');
   });
 }
 
@@ -225,25 +287,51 @@ function itemForm(shopId, existing) {
     <label>商品名 *<input name="name" required value="${safeText(existing?.name)}"></label>
     <label>現在の値段（円）<input name="price" inputmode="numeric" value="${safeText(existing?.price)}"></label>
     <label>メモ<textarea name="memo">${safeText(existing?.memo)}</textarea></label>
+    ${photoField('この商品の写真を撮る・選ぶ（複数可）', 'この写真の商品を買った日')}
     <div class="actions"><button>保存</button><button type="button" class="secondary" id="cancel">戻る</button>
     ${deletable(existing) ? '<button type="button" class="secondary" id="delete">端末から削除</button>' : ''}</div></form>`);
-  $('#cancel').onclick = () => detail(shopId);
+  const form = $('#item-form'), saveButton = form.querySelector('.actions button:not([type=button])');
+  const photos = bindPhotoField(form, existing ? state.photos.filter(p => p.itemId === existing.id) : []);
+  $('#cancel').onclick = () => { if (photos.canLeave()) detail(shopId); };
   $('#delete')?.addEventListener('click', async () => {
     if (state.visitItems.some(x => x.itemId === existing.id) || state.photos.some(x => x.itemId === existing.id)) return say('この商品は訪問の記録で使っているため、削除できません');
     if (!confirm(`「${existing.name}」を端末から削除しますか？`)) return;
     await DB.deleteRecord('items', existing);
     await showSaved(shopId, '削除しました');
   });
-  onSubmit($('#item-form'), async () => {
-    const f = new FormData($('#item-form')), name = String(f.get('name')).trim();
+  onSubmit(form, async () => {
+    if (photos.busy()) return say('写真の準備が終わるまでお待ちください');
+    const f = new FormData(form), name = String(f.get('name')).trim(), changes = [];
     if (!name) throw Error('商品名を入れてください');
     const values = {name, price: parsePrice(f.get('price'), name), memo: String(f.get('memo')).trim()};
-    if (existing && same(existing, values, Object.keys(values))) return detail(shopId);
-    const row = {...values, shopId, ...await meta(existing)};
-    check('items', row);
-    await DB.saveRecord('items', row);
+    let itemId = existing?.id;
+    if (!existing || !same(existing, values, Object.keys(values))) {
+      const row = {...values, shopId, ...await meta(existing)};
+      check('items', row);
+      changes.push({table: 'items', row});
+      itemId = row.id;
+    }
+    if (photos.picked.length) {
+      const visit = await visitForPhotos(changes, shopId, f.get('visitDate'), itemId);
+      if (!state.visitItems.some(x => x.visitId === visit.id && x.itemId === itemId)) {
+        const {createdAt, ...info} = await meta();
+        const link = {visitId: visit.id, itemId, price: values.price, rating: null, comment: '', ...info};
+        check('visitItems', link);
+        changes.push({table: 'visitItems', row: link});
+      }
+      for (const p of photos.picked) changes.push({table: 'photos', row: photoRow(p, visit.id, itemId)});
+    }
+    if (!changes.length) return detail(shopId);
+    saveButton.disabled = true;
+    try { await DB.applyBatch(changes); } finally { saveButton.disabled = false; }
     await showSaved(shopId, '保存しました');
   });
+}
+function photoRow(p, visitId, itemId) {
+  const id = uuid(), row = {id, visitId, itemId, fileName: `${id}.jpg`, width: p.width, height: p.height, createdAt: iso(),
+    pending: true, everShared: false, localNew: true, thumb: p.thumb, fullImage: p.fullImage};
+  check('photos', row);
+  return row;
 }
 
 // ---------- 訪問 ----------
@@ -454,7 +542,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
     if (!field('visitDate').value) throw Error('日付を入れてください');
     saving = saveButton.disabled = true;
     try {
-      const now = iso(), device = await DB.deviceId(), changes = [];
+      const changes = [];
       const values = {visitDate: field('visitDate').value, rating: field('rating').value ? Number(field('rating').value) : null, impression: field('impression').value.trim()};
       const visit = {...values, shopId, ...await meta(editing)};
       check('visits', visit);
@@ -489,12 +577,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
         changes.push({table: 'visitItems', row});
       }
       for (const link of oldLinks) if (!keptLinks.has(link.id) && deletable(link)) changes.push({table: 'visitItems', id: link.id, delete: true});
-      for (const p of picked) {
-        const id = uuid(), row = {id, visitId: visit.id, itemId: itemOfRow.get(p.key) || null, fileName: `${id}.jpg`, width: p.width, height: p.height, createdAt: now,
-          pending: true, everShared: false, localNew: true, thumb: p.thumb, fullImage: p.fullImage};
-        check('photos', row);
-        changes.push({table: 'photos', row});
-      }
+      for (const p of picked) changes.push({table: 'photos', row: photoRow(p, visit.id, itemOfRow.get(p.key) || null)});
       if (changes.length) await DB.applyBatch(changes);
       closed = true;
       await DB.clearDraft();
