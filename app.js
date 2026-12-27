@@ -129,7 +129,7 @@ function detail(id, openVisitId = null) {
   const thumb = p => p ? `<img class="thumb" alt="写真を大きく見る" data-photo="${p.id}" src="${imageUrl(p.thumb)}">` : '';
   const photosOf = v => state.photos.filter(p => p.visitId === v.id && p.thumb);
   const newest = test => visits.map(v => photosOf(v).find(test)).find(Boolean);
-  const itemHtml = items.map(i => `<div class="card line">${thumb(newest(p => p.itemId === i.id))}<span class="grow">${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
+  const itemHtml = items.map(i => `<div class="card line">${thumb(newest(p => p.itemId === i.id))}<span class="grow">${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}${i.memo ? `<span class="hint item-memo">${safeText(i.memo)}</span>` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
   const visitHtml = visits.map(v => {
     const left = new Set(photosOf(v)), links = state.visitItems.filter(x => x.visitId === v.id);
     const take = test => { const list = [...left].filter(test); list.forEach(p => left.delete(p)); return list.length ? `<div class="row">${list.map(thumb).join('')}</div>` : ''; };
