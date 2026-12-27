@@ -119,41 +119,47 @@ function renderResults() {
 }
 
 // ---------- 店の詳細 ----------
-function detail(id) {
+function detail(id, openVisitId = null) {
   const shop = state.shops.find(x => x.id === id);
   if (!shop) return search();
-  const items = state.items.filter(x => x.shopId === id);
+  const items = state.items.filter(x => x.shopId === id).sort((a, b) => a.name.localeCompare(b.name, 'ja'));
   const visits = state.visits.filter(x => x.shopId === id).sort((a, b) => b.visitDate.localeCompare(a.visitDate) || timeMs(b.createdAt) - timeMs(a.createdAt));
   frame(shop.name, '');
-  const thumbs = list => list.length ? `<div class="row">${list.map(p => `<img class="thumb" alt="写真" src="${imageUrl(p.thumb)}">`).join('')}</div>` : '';
-  const latest = i => { for (const v of visits) { const p = state.photos.find(x => x.visitId === v.id && x.itemId === i.id && x.thumb); if (p) return thumbs([p]); } return ''; };
-  const itemHtml = items.map(i => `<div class="card line">${latest(i)}<span class="grow">${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
+  // 同じ写真を何度も並べない：店の写真は上に小さく1枚、商品の写真は商品の横に1枚、ほかは訪問を開いたときだけ
+  const thumb = p => p ? `<img class="thumb" alt="写真を大きく見る" data-photo="${p.id}" src="${imageUrl(p.thumb)}">` : '';
+  const photosOf = v => state.photos.filter(p => p.visitId === v.id && p.thumb);
+  const newest = test => visits.map(v => photosOf(v).find(test)).find(Boolean);
+  const itemHtml = items.map(i => `<div class="card line">${thumb(newest(p => p.itemId === i.id))}<span class="grow">${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
   const visitHtml = visits.map(v => {
-    const left = new Set(state.photos.filter(p => p.visitId === v.id && p.thumb));
-    const take = test => { const list = [...left].filter(test); list.forEach(p => left.delete(p)); return thumbs(list); };
-    const bought = state.visitItems.filter(x => x.visitId === v.id).map(x =>
-      `<div>${safeText(state.items.find(i => i.id === x.itemId)?.name || '商品')}${x.price != null ? `　${x.price}円` : ''}　${stars(x.rating)}　${safeText(x.comment || '')}</div>${take(p => p.itemId === x.itemId)}`).join('');
-    const photos = take(() => true);
-    return `<article class="card"><b>${safeText(v.visitDate)}</b> <span class="stars">${stars(v.rating)}</span><p class="text">${safeText(v.impression || '')}</p>
-      ${bought}${photos}<button class="secondary" data-visit="${v.id}">訪問を修正</button></article>`;
+    const left = new Set(photosOf(v)), links = state.visitItems.filter(x => x.visitId === v.id), count = left.size;
+    const take = test => { const list = [...left].filter(test); list.forEach(p => left.delete(p)); return list.length ? `<div class="row">${list.map(thumb).join('')}</div>` : ''; };
+    const bought = links.map(x => `<div>${safeText(state.items.find(i => i.id === x.itemId)?.name || '商品')}${x.price != null ? `　${x.price}円` : ''}　${stars(x.rating)}　${safeText(x.comment || '')}</div>${take(p => p.itemId === x.itemId)}`).join('');
+    const summary = [links.length && `商品${links.length}`, count && `写真${count}`].filter(Boolean).join('・');
+    return `<details class="card visit" ${v.id === openVisitId ? 'open' : ''}><summary><b>${safeText(v.visitDate.replaceAll('-', '/'))}</b><span class="stars">${stars(v.rating)}</span><span class="hint grow">${summary}</span></summary>
+      ${v.impression ? `<p class="text">${safeText(v.impression)}</p>` : ''}${bought}${take(() => true)}<button class="secondary" data-visit="${v.id}">訪問を修正</button></details>`;
   }).join('');
-  const shopPhoto = visits.map(v => state.photos.find(p => p.visitId === v.id && !p.itemId && p.thumb)).find(Boolean);
-  view.insertAdjacentHTML('beforeend', `${shopPhoto ? `<img class="shop-photo" alt="お店の写真" src="${imageUrl(shopPhoto.thumb)}">` : ''}<p>${shop.isClosed ? '<span class="error">閉店</span>　' : ''}${safeText([shop.address, shop.phone].filter(Boolean).join('　'))}</p>
-    ${shop.memo ? `<p class="text">${safeText(shop.memo)}</p>` : ''}
-    <div class="actions"><button id="add-visit">この店に訪問を追加</button><button class="secondary" id="edit-shop">店を修正</button></div>
+  const shopPhoto = newest(p => !p.itemId);
+  view.insertAdjacentHTML('beforeend', `<div class="shop-head"><div class="grow">${shop.isClosed ? '<div class="error">閉店</div>' : ''}<div>${safeText(shop.address || '')}</div><div>${safeText(shop.phone || '')}</div>
+    ${shop.memo ? `<div class="text">${safeText(shop.memo)}</div>` : ''}</div>${thumb(shopPhoto)}</div>
+    <div class="shop-buttons"><button id="add-visit">訪問を追加</button><button class="secondary" id="edit-shop">店を修正</button><button class="secondary" id="back">検索へ戻る</button></div>
     <h2>訪問</h2>${visitHtml || '<p>訪問記録はまだありません</p>'}
-    <h2>商品</h2>${itemHtml || '<p>商品はまだありません</p>'}
-    <div class="actions"><button class="secondary" id="add-item">商品を追加</button><button class="secondary" id="back">検索へ戻る</button></div>`);
+    <div class="heading"><h2>商品</h2><button class="secondary" id="add-item">商品を追加</button></div>${itemHtml || '<p>商品はまだありません</p>'}`);
   $('#add-visit').onclick = () => openVisit(id);
   $('#edit-shop').onclick = () => shopForm(shop);
   $('#add-item').onclick = () => itemForm(id);
   $('#back').onclick = search;
   view.querySelectorAll('[data-item]').forEach(b => { b.onclick = () => itemForm(id, state.items.find(i => i.id === b.dataset.item)); });
   view.querySelectorAll('[data-visit]').forEach(b => { b.onclick = () => openVisit(id, b.dataset.visit); });
+  view.querySelectorAll('[data-photo]').forEach(img => { img.onclick = () => zoom(state.photos.find(p => p.id === img.dataset.photo)); });
 }
-async function showSaved(shopId, message) {
+function zoom(photo) {
+  if (!photo) return;
+  view.insertAdjacentHTML('beforeend', `<div id="zoom" role="dialog" aria-label="写真"><img alt="写真" src="${imageUrl(photo.fullImage || photo.thumb)}"><button class="secondary">閉じる</button></div>`);
+  $('#zoom').onclick = () => $('#zoom').remove();
+}
+async function showSaved(shopId, message, visitId = null) {
   await refresh();
-  await detail(shopId);
+  detail(shopId, visitId);
   say(message);
 }
 async function meta(existing) {     // 新規・修正で共通の管理項目
@@ -581,7 +587,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
       if (changes.length) await DB.applyBatch(changes);
       closed = true;
       await DB.clearDraft();
-      await showSaved(shopId, '保存しました');
+      await showSaved(shopId, '保存しました', visit.id);
     } finally { saving = saveButton.disabled = false; }
   });
 }
