@@ -131,15 +131,14 @@ function detail(id, openVisitId = null) {
   const newest = test => visits.map(v => photosOf(v).find(test)).find(Boolean);
   const itemHtml = items.map(i => `<div class="card line">${thumb(newest(p => p.itemId === i.id))}<span class="grow">${safeText(i.name)}${i.price != null ? `　${i.price}円` : ''}</span><button class="secondary" data-item="${i.id}">修正</button></div>`).join('');
   const visitHtml = visits.map(v => {
-    const left = new Set(photosOf(v)), links = state.visitItems.filter(x => x.visitId === v.id), count = left.size;
+    const left = new Set(photosOf(v)), links = state.visitItems.filter(x => x.visitId === v.id);
     const take = test => { const list = [...left].filter(test); list.forEach(p => left.delete(p)); return list.length ? `<div class="row">${list.map(thumb).join('')}</div>` : ''; };
     const bought = links.map(x => `<div>${safeText(state.items.find(i => i.id === x.itemId)?.name || '商品')}${x.price != null ? `　${x.price}円` : ''}　${stars(x.rating)}　${safeText(x.comment || '')}</div>${take(p => p.itemId === x.itemId)}`).join('');
-    const summary = [links.length && `商品${links.length}`, count && `写真${count}`].filter(Boolean).join('・');
-    return `<details class="card visit" ${v.id === openVisitId ? 'open' : ''}><summary><b>${safeText(v.visitDate.replaceAll('-', '/'))}</b><span class="stars">${stars(v.rating)}</span><span class="hint grow">${summary}</span></summary>
+    return `<details class="card visit" ${v.id === openVisitId ? 'open' : ''}><summary><b>${safeText(v.visitDate.replaceAll('-', '/'))}</b><span class="stars">${stars(v.rating)}</span></summary>
       ${v.impression ? `<p class="text">${safeText(v.impression)}</p>` : ''}${bought}${take(() => true)}<button class="secondary" data-visit="${v.id}">訪問を修正</button></details>`;
   }).join('');
   const shopPhoto = newest(p => !p.itemId);
-  view.insertAdjacentHTML('beforeend', `<div class="shop-head"><div class="grow">${shop.isClosed ? '<div class="error">閉店</div>' : ''}<div>${safeText(shop.address || '')}</div><div>${safeText(shop.phone || '')}</div>
+  view.insertAdjacentHTML('beforeend', `<div class="shop-head"><div class="grow">${shop.isClosed ? '<div class="error">閉店</div>' : ''}${shop.address ? `<div>${safeText(shop.address)}${mapLink(shop)}</div>` : ''}<div>${safeText(shop.phone || '')}</div>
     ${shop.memo ? `<div class="text">${safeText(shop.memo)}</div>` : ''}</div>${thumb(shopPhoto)}</div>
     <div class="shop-buttons"><button id="add-visit">訪問を追加</button><button class="secondary" id="edit-shop">店を修正</button><button class="secondary" id="back">検索へ戻る</button></div>
     <h2>訪問</h2>${visitHtml || '<p>訪問記録はまだありません</p>'}
@@ -151,6 +150,10 @@ function detail(id, openVisitId = null) {
   view.querySelectorAll('[data-item]').forEach(b => { b.onclick = () => itemForm(id, state.items.find(i => i.id === b.dataset.item)); });
   view.querySelectorAll('[data-visit]').forEach(b => { b.onclick = () => openVisit(id, b.dataset.visit); });
   view.querySelectorAll('[data-photo]').forEach(img => { img.onclick = () => zoom(state.photos.find(p => p.id === img.dataset.photo)); });
+}
+function mapLink(shop) {     // 押したときだけ、店名と住所を付けてGoogleマップを開く
+  const url = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(`${shop.name} ${shop.address}`);
+  return `<a class="map" href="${url}" target="_blank" rel="noopener noreferrer" aria-label="地図を開く"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="#d8283f" d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7z"/><circle cx="12" cy="9" r="2.6" fill="#fff"/></svg></a>`;
 }
 function zoom(photo) {
   if (!photo) return;
