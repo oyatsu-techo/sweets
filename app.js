@@ -32,6 +32,7 @@ function frame(title, body) {
   screenNo++;
   imageUrls.forEach(url => URL.revokeObjectURL(url));
   imageUrls = [];
+  shopIcons = new Map();
   view.innerHTML = `<h1>${safeText(title)}</h1>${body}`;
   window.scrollTo(0, 0);
   return screenNo;
@@ -91,6 +92,21 @@ function check(table, row) {
 }
 
 // ---------- 検索 ----------
+// 店の写真：いちばん新しい訪問の、商品に付いていない写真
+function visitsOf(shopId) {
+  return state.visits.filter(x => x.shopId === shopId).sort((a, b) => b.visitDate.localeCompare(a.visitDate) || timeMs(b.createdAt) - timeMs(a.createdAt));
+}
+function shopPhotoOf(shopId) {
+  return visitsOf(shopId).map(v => state.photos.find(p => p.visitId === v.id && !p.itemId && p.thumb)).find(Boolean);
+}
+let shopIcons = new Map();     // 文字を打つたびに写真を読み直さないよう、画面を開いている間は使い回す
+function shopIcon(shopId) {
+  if (!shopIcons.has(shopId)) {
+    const photo = shopPhotoOf(shopId);
+    shopIcons.set(shopId, photo ? `<img class="shop-icon" alt="" src="${imageUrl(photo.thumb)}">` : '');
+  }
+  return shopIcons.get(shopId);
+}
 async function search() {
   await refresh();
   const draft = await DB.loadDraft();
@@ -112,8 +128,8 @@ function renderResults() {
     const text = [shop.name, shop.reading, shop.phone, shop.address, ...state.items.filter(i => i.shopId === shop.id).map(i => i.name)].map(normalizeSearch).join('|');
     return !term || text.includes(term) || (!!number && digits(shop.phone).includes(number));
   });
-  $('#results').innerHTML = found.map(shop => `<button class="card result full secondary" data-id="${shop.id}"><span><b>${safeText(shop.name)}</b>${shop.isClosed ? '　<span class="error">閉店</span>' : ''}
-    <span class="hint block">${safeText([shop.reading, shop.address, shop.phone].filter(Boolean).join('　'))}</span></span></button>`).join('')
+  $('#results').innerHTML = found.map(shop => `<button class="card result full secondary" data-id="${shop.id}"><span class="grow"><b>${safeText(shop.name)}</b>${shop.isClosed ? '　<span class="error">閉店</span>' : ''}
+    <span class="hint block">${safeText([shop.reading, shop.address, shop.phone].filter(Boolean).join('　'))}</span></span>${shopIcon(shop.id)}</button>`).join('')
     || '<p class="hint">見つかりません。新しい店を登録できます。</p>';
   $('#results').querySelectorAll('[data-id]').forEach(b => { b.onclick = () => detail(b.dataset.id); });
 }
@@ -123,7 +139,7 @@ function detail(id, openVisitId = null) {
   const shop = state.shops.find(x => x.id === id);
   if (!shop) return search();
   const items = state.items.filter(x => x.shopId === id).sort((a, b) => a.name.localeCompare(b.name, 'ja'));
-  const visits = state.visits.filter(x => x.shopId === id).sort((a, b) => b.visitDate.localeCompare(a.visitDate) || timeMs(b.createdAt) - timeMs(a.createdAt));
+  const visits = visitsOf(id);
   frame(shop.name, '');
   // 同じ写真を何度も並べない：店の写真は上に小さく1枚、商品の写真は商品の横に1枚、ほかは訪問を開いたときだけ
   const thumb = p => p ? `<img class="thumb" alt="写真を大きく見る" data-photo="${p.id}" src="${imageUrl(p.thumb)}">` : '';
@@ -137,7 +153,7 @@ function detail(id, openVisitId = null) {
     return `<details class="card visit" ${v.id === openVisitId ? 'open' : ''}><summary><b>${safeText(v.visitDate.replaceAll('-', '/'))}</b><span class="stars">${stars(v.rating)}</span></summary>
       ${v.impression ? `<p class="text">${safeText(v.impression)}</p>` : ''}${bought}${take(() => true)}<button class="secondary" data-visit="${v.id}">訪問を修正</button></details>`;
   }).join('');
-  const shopPhoto = newest(p => !p.itemId);
+  const shopPhoto = shopPhotoOf(id);
   view.insertAdjacentHTML('beforeend', `<div class="shop-head"><div class="grow">${shop.isClosed ? '<div class="error">閉店</div>' : ''}${shop.address ? `<div>${safeText(shop.address)}${mapLink(shop)}</div>` : ''}<div>${safeText(shop.phone || '')}</div>
     ${shop.memo ? `<div class="text">${safeText(shop.memo)}</div>` : ''}</div>${thumb(shopPhoto)}</div>
     <div class="shop-buttons"><button id="add-visit">訪問を追加</button><button class="secondary" id="edit-shop">店を修正</button><button class="secondary" id="back">検索へ戻る</button></div>
