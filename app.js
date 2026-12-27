@@ -7,7 +7,8 @@ const $ = s => document.querySelector(s);
 const view = $('#view');
 const LOCAL_KEYS = ['pending', 'everShared', 'localNew', 'thumb', 'fullImage'];   // ZIPに入れない、端末だけの項目
 const FIELD_NAMES = {name: '名前', price: '値段', rating: '評価', visitDate: '訪問日', isClosed: '閉店の印', shopId: '店', itemId: '商品', visitId: '訪問'};
-let state = null;        // 端末にある全記録
+let state = null;        // 端末にある全記録（消す依頼中の写真は除く）
+let removedPhotos = [];  // 端末では消したが、PCではまだ消えていない写真
 let prepared = [];       // 送信用ZIP
 let part = 0;            // 次に送るZIPの番号
 let allSent = false;
@@ -42,9 +43,37 @@ function imageUrl(bytes) {
   imageUrls.push(url);
   return url;
 }
+const pendingCount = () => Object.values(state).flat().filter(row => row.pending).length + removedPhotos.length;
+// 写真を消す。一度でも送った写真は「消す依頼」として残し、次に送ったときPCからも消す
+async function removePhoto(photo) {
+  if (!confirm(deletable(photo) ? 'この写真を削除しますか？' : 'この写真を削除しますか？\n次に「送る」をしたとき、PCからも消えます。')) return false;
+  const {thumb, fullImage, ...rest} = photo;
+  await DB.applyBatch([deletable(photo) ? {table: 'photos', id: photo.id, delete: true} : {table: 'photos', row: {...rest, pending: true, removed: true, removedAt: iso()}}]);
+  await refresh();
+  say(deletable(photo) ? '写真を削除しました' : '写真を削除しました。PCからも消すには「送る」をしてください');
+  return true;
+}
+const savedPhoto = p => `<figure class="photo saved" data-saved="${p.id}">${p.thumb ? `<img class="thumb" alt="保存済みの写真（長押しで削除）" draggable="false" src="${imageUrl(p.thumb)}">` : '<span class="hint">表示できない写真</span>'}</figure>`;
+const holdHint = list => list.length ? '<p class="hint hold-hint">写真を長押しすると削除できます</p>' : '';
+// 長押し。指が動いたとき（画面を送るとき）と、すぐ離したときは何もしない
+function onHold(node, run) {
+  let timer = 0, x = 0, y = 0;
+  const stop = () => { clearTimeout(timer); node.classList.remove('holding'); };
+  node.addEventListener('pointerdown', e => {
+    stop(); if (e.button || !e.isPrimary) return;
+    x = e.clientX; y = e.clientY;
+    node.classList.add('holding');
+    timer = setTimeout(() => { stop(); run(); }, 600);
+  });
+  node.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - x, e.clientY - y) > 10) stop(); });
+  for (const name of ['pointerup', 'pointercancel', 'pointerleave']) node.addEventListener(name, stop);
+  node.addEventListener('contextmenu', e => e.preventDefault());
+}
 async function refresh() {
   state = await DB.all();
-  const count = Object.values(state).flat().filter(row => row.pending).length;
+  removedPhotos = state.photos.filter(p => p.removed);
+  state.photos = state.photos.filter(p => !p.removed);
+  const count = pendingCount();
   $('#pending').textContent = `PCで未確認 ${count}件`;
   return count;
 }
@@ -117,7 +146,8 @@ async function search() {
   $('#q').addEventListener('input', renderResults);
   $('#new-shop').onclick = () => shopForm();
   $('#transfer').onclick = transfer;
-  const old = Object.values(state).flat().filter(row => row.pending && Date.now() - timeMs(row.updatedAt || row.createdAt) > 7 * 86400000).length;
+  const old = Object.values(state).flat().filter(row => row.pending && Date.now() - timeMs(row.updatedAt || row.createdAt) > 7 * 86400000).length
+    + removedPhotos.filter(p => Date.now() - timeMs(p.removedAt) > 7 * 86400000).length;
   if (old) $('#old-pending').textContent = `PCで未確認のまま7日以上たった記録が ${old}件あります。「送信と読み込み」を開いてください。`;
   renderResults();
   if (draft) showDraftChoice($('#draft-box'), draft, () => { if (screen === screenNo) $('#draft-box').innerHTML = ''; });
@@ -195,7 +225,19 @@ const photoField = (label, dateLabel) => `<div class="row" id="form-saved"></div
 function bindPhotoField(form, saved) {
   const picked = [], screen = screenNo, input = $('#form-photos'), saveButton = form.querySelector('.actions button:not([type=button])');
   let shrinking = false;
-  $('#form-saved').innerHTML = saved.filter(p => p.thumb).map(p => `<img class="thumb" alt="保存済みの写真" src="${imageUrl(p.thumb)}">`).join('');
+  const showSaved = () => {
+    $('#form-saved').innerHTML = saved.map(savedPhoto).join('') + holdHint(saved);
+    $('#form-saved').querySelectorAll('[data-saved]').forEach(b => onHold(b, async () => {
+      const photo = saved.find(p => p.id === b.dataset.saved);
+      if (saveButton.disabled || !photo || !await removePhoto(photo) || screen !== screenNo) return;
+      saved = saved.filter(p => p !== photo);
+      // 差し替えなら、前の写真と同じ日の訪問に付ける
+      const visit = state.visits.find(v => v.id === photo.visitId);
+      if (visit) form.elements.visitDate.value = visit.visitDate;
+      showSaved();
+    }));
+  };
+  showSaved();
   const show = (failed = 0) => {
     $('#form-picked').innerHTML = picked.map((p, i) => `<figure class="photo"><img class="thumb" alt="選んだ写真" src="${p.url}"><button type="button" class="secondary" data-form-photo="${i}">外す</button></figure>`).join('');
     $('#form-picked').querySelectorAll('[data-form-photo]').forEach(b => { b.onclick = () => { if (saveButton.disabled) return; picked.splice(Number(b.dataset.formPhoto), 1); show(); }; });
@@ -489,10 +531,8 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
   }
   function showSavedPhotos() {
     const photos = editing ? state.photos.filter(p => p.visitId === editing.id) : [], shown = new Set();
-    const canDelete = p => deletable(p) || p.id === brokenPhotoId;
     const draw = (area, list) => {
-      area.querySelector('.saved-photos').innerHTML = list.map(p => `<figure class="photo">${p.thumb ? `<img class="thumb" alt="保存済みの写真" src="${imageUrl(p.thumb)}">` : '<span class="hint">表示できない写真</span>'}
-        ${canDelete(p) ? `<button type="button" class="secondary" data-delete-photo="${p.id}">削除</button>` : ''}</figure>`).join('');
+      area.querySelector('.saved-photos').innerHTML = list.map(savedPhoto).join('');
       list.forEach(p => shown.add(p.id));
     };
     for (const node of rows()) {
@@ -500,14 +540,12 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
       draw(node, link ? photos.filter(p => p.itemId === link.itemId && !shown.has(p.id)) : []);
     }
     draw($('#visit-photos'), photos.filter(p => !shown.has(p.id)));
-    form.querySelectorAll('[data-delete-photo]').forEach(b => {
-      b.onclick = async () => {
-        if (!confirm('この写真を端末から削除しますか？')) return;
-        await DB.applyBatch([{table: 'photos', id: b.dataset.deletePhoto, delete: true}]);
-        await refresh();
-        if (onScreen()) showSavedPhotos();
-        say('写真を削除しました');
-      };
+    $('#visit-photos .saved-photos').insertAdjacentHTML('beforeend', holdHint(photos));     // 説明は画面に1回だけ
+    form.querySelectorAll('[data-saved]').forEach(b => {
+      onHold(b, async () => {
+        const photo = state.photos.find(p => p.id === b.dataset.saved);
+        if (photo && await removePhoto(photo) && onScreen()) showSavedPhotos();
+      });
     });
   }
   async function addPhotos(input, key) {
@@ -643,7 +681,7 @@ async function prepareSend(screen) {
     }
     if (screen !== screenNo) return;
     prepared = files;
-    const count = Object.values(state).flat().filter(r => r.pending).length;
+    const count = pendingCount();
     message = files.length ? `${count}件の記録を送る準備ができました。${files.length > 1 ? `写真が多いため、${files.length}回に分けて送ります。` : ''}` : '未確認の記録はありません。';
   } catch (err) { message = `送る準備ができません: ${err.message}`; broken = err.row ? err : null; }
   if (screen !== screenNo) return;
@@ -676,7 +714,7 @@ function nextPart() {
 }
 async function buildZips() {
   const pending = Object.fromEntries(Object.entries(state).map(([table, rows]) => [table, rows.filter(r => r.pending)]));
-  if (Object.values(pending).every(rows => !rows.length)) return [];
+  if (Object.values(pending).every(rows => !rows.length) && !removedPhotos.length) return [];
   for (const [table, rows] of Object.entries(pending)) for (const row of rows) check(table, row);
   for (const photo of pending.photos) {
     const b = photo.fullImage instanceof ArrayBuffer ? new Uint8Array(photo.fullImage) : [];
@@ -693,6 +731,7 @@ async function buildZips() {
     const data = {appId: APP_ID, schemaVersion: SCHEMA_VERSION, deviceId: device, createdAt: iso()};
     for (const table of ['shops', 'items', 'visits', 'visitItems']) data[table] = pending[table].map(withoutLocal);
     data.photos = photos.map(withoutLocal);
+    if (removedPhotos.length) data.deletePhotoIds = removedPhotos.map(p => p.id);
     validateData(data, 'send');
     const zip = await makeZip([['data.json', new TextEncoder().encode(JSON.stringify(data))], ...photos.map(p => [`photos/${p.id}.jpg`, new Uint8Array(p.fullImage)])]);
     files.push(new File([zip], `sweets-mobile-${device.slice(0, 8)}-${stamp}-${counter}-${i + 1}.zip`, {type: 'application/zip'}));
@@ -750,7 +789,7 @@ async function importZip(file, screen) {
       if (saved.lastExportedAt && timeMs(data.exportedAt) < timeMs(saved.lastExportedAt)) throw Error('前回読み込んだデータより古いファイルです');
       const merged = mergeRecords(local, data, data.deletedIds, new Set(thumbs.keys()));
       for (const photo of merged.data.photos) {
-        if (!thumbs.has(photo.id)) continue;
+        if (photo.removed || !thumbs.has(photo.id)) continue;
         photo.thumb = thumbs.get(photo.id);
         if (!photo.pending) delete photo.fullImage;      // PCに写真があると確かめられたので、大きい写真を消す
       }
