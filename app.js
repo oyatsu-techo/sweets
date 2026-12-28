@@ -1,7 +1,7 @@
 // 画面の処理。ZIP・検査・突き合わせは core.js、端末への保存は db.js。
 import * as DB from './db.js';
 import {APP_ID, SCHEMA_VERSION, APP_VERSION, localDate, normalizeSearch, digits, safeText, validateRow, validateData,
-  makeZip, readZip, mergeRecords, timeMs, splitPhotos} from './core.js';
+  makeZip, readZip, mergeRecords, timeMs, splitPhotos, readReceipt, findPhone, cleanAddress} from './core.js';
 
 const $ = s => document.querySelector(s);
 const view = $('#view');
@@ -289,8 +289,42 @@ function similarName(a, b) {
   }
   return prev[b.length] <= Math.max(1, Math.floor(Math.min(a.length, b.length) * .2));
 }
+// レシートの文字を貼ると、店名・住所・電話番号に分けて入れる。写真も、貼った文字も保存しない
+function receiptField() {
+  return `<details class="card receipt"><summary>レシートから入れる</summary>
+    <p class="hint">カメラアプリでレシートを映し、文字のマークを押します。文字を長押しして「すべてを選択」→「コピー」。ここに戻って「貼り付ける」を押します。シャッターは押さなくて大丈夫です。</p>
+    <button type="button" class="secondary" id="receipt-paste">貼り付ける</button>
+    <textarea id="receipt-text" aria-label="レシートの文字" placeholder="ここに文字を貼ってもかまいません"></textarea>
+    <p id="receipt-result" class="hint" role="status"></p><div id="receipt-names" class="actions"></div></details>`;
+}
+function bindReceipt(form) {
+  const box = $('#receipt-text'), auto = {};
+  const put = (key, value) => {            // 自分で書いた文字は上書きしない
+    const field = form.elements[key];
+    if (!value || (field.value.trim() && field.value !== auto[key])) return false;
+    field.value = auto[key] = value;
+    return true;
+  };
+  const fill = () => {
+    const r = readReceipt(box.value);
+    const done = [put('name', r.names[0]) && '店名', put('address', r.address) && '住所', put('phone', r.phone) && '電話番号'].filter(Boolean);
+    $('#receipt-result').textContent = !box.value.trim() ? '' : done.length ? `${done.join('・')}を入れました。下の欄で、違うところを直してください。` : '入れられる文字が見つかりませんでした。';
+    $('#receipt-names').innerHTML = r.names.length > 1 ? '<span class="hint">店名はどれですか？</span>' + r.names.map((n, i) => `<button type="button" class="secondary" data-name="${i}">${safeText(n)}</button>`).join('') : '';
+    $('#receipt-names').querySelectorAll('[data-name]').forEach(b => { b.onclick = () => { form.elements.name.value = auto.name = r.names[b.dataset.name]; say(`店名を「${auto.name}」にしました`); }; });
+  };
+  box.addEventListener('input', fill);
+  $('#receipt-paste').onclick = async () => {
+    let text = '';
+    try { text = await navigator.clipboard.readText(); } catch { return say('貼り付けられませんでした。下の欄を長押しして「ペースト」を押してください'); }
+    if (!box.isConnected) return;
+    if (!text.trim()) return say('コピーした文字がありません');
+    box.value = text;
+    fill();
+  };
+}
 function shopForm(existing) {
   frame(existing ? '店を修正' : '新しい店を登録', `<form id="shop-form" class="stack">
+    ${existing ? '' : receiptField()}
     <label>店名 *<input name="name" required value="${safeText(existing?.name)}"></label>
     <label>よみ<input name="reading" value="${safeText(existing?.reading)}"></label>
     <label>住所<input name="address" value="${safeText(existing?.address)}"></label>
@@ -304,6 +338,10 @@ function shopForm(existing) {
   let confirmed = false;
   const form = $('#shop-form'), saveButton = form.querySelector('.actions button:not([type=button])');
   const photos = bindPhotoField(form, existing ? state.photos.filter(p => isShopPhoto(p, existing.id)) : []);
+  if (!existing) bindReceipt(form);
+  // カメラで読み取ると「電話：」「住所：」なども一緒に入るので、欄を離れるときに取る
+  form.elements.phone.addEventListener('change', e => { const n = /[^\d\s()+-]/.test(e.target.value) && findPhone(e.target.value); if (n) e.target.value = n; });
+  form.elements.address.addEventListener('change', e => { e.target.value = cleanAddress(e.target.value); });
   $('#cancel').onclick = () => { if (photos.canLeave()) existing ? detail(existing.id) : search(); };
   $('#delete')?.addEventListener('click', async () => {
     if (state.items.some(i => i.shopId === existing.id) || state.visits.some(v => v.shopId === existing.id)) return say('この店には商品か訪問の記録があるため、削除できません');
