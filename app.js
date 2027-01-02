@@ -1,7 +1,7 @@
 // 画面の処理。ZIP・検査・突き合わせは core.js、端末への保存は db.js。
 import * as DB from './db.js';
 import {APP_ID, SCHEMA_VERSION, APP_VERSION, localDate, normalizeSearch, digits, safeText, validateRow, validateData,
-  makeZip, readZip, mergeRecords, timeMs, splitPhotos, readReceipt, findPhone, cleanAddress} from './core.js';
+  makeZip, readZip, mergeRecords, timeMs, splitPhotos, readReceipt, readReceiptItems, findPhone, cleanAddress} from './core.js';
 
 const $ = s => document.querySelector(s);
 const view = $('#view');
@@ -295,7 +295,7 @@ function receiptField() {
     <p class="hint">カメラアプリでレシートを映し、文字のマークを押します。文字を長押しして「すべてを選択」→「コピー」。ここに戻って「貼り付ける」を押します。シャッターは押さなくて大丈夫です。</p>
     <button type="button" class="secondary" id="receipt-paste">貼り付ける</button>
     <textarea id="receipt-text" aria-label="レシートの文字" placeholder="ここに文字を貼ってもかまいません"></textarea>
-    <p id="receipt-result" class="hint" role="status"></p><div id="receipt-names" class="actions"></div></details>`;
+    <p id="receipt-result" class="hint" role="status"></p><div id="receipt-names" class="actions"></div><div id="receipt-items"></div></details>`;
 }
 function bindReceipt(form) {
   const box = $('#receipt-text'), auto = {};
@@ -312,6 +312,9 @@ function bindReceipt(form) {
     $('#receipt-names').innerHTML = r.names.length > 1 ? '<span class="hint">店名はどれですか？</span>' + r.names.map((n, i) => `<button type="button" class="secondary" data-name="${i}">${safeText(n)}</button>`).join('') : '';
     $('#receipt-names').querySelectorAll('[data-name]').forEach(b => { b.onclick = () => { form.elements.name.value = auto.name = r.names[b.dataset.name]; say(`店名を「${auto.name}」にしました`); }; });
   };
+  bindPaste(box, fill);
+}
+function bindPaste(box, fill) {
   box.addEventListener('input', fill);
   $('#receipt-paste').onclick = async () => {
     let text = '';
@@ -498,7 +501,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
     <label>日付 *<input name="visitDate" type="date" required value="${safeText(start.visitDate)}"></label>
     <label>評価<select name="rating">${ratingOptions(start.rating, '選ばない')}</select></label>
     <label>感想<textarea name="impression">${safeText(start.impression)}</textarea></label>
-    <h2>買った商品</h2><div id="purchases"></div><button type="button" class="secondary" id="add-purchase">買った商品を追加</button>
+    <h2>買った商品</h2>${receiptField()}<div id="purchases"></div><button type="button" class="secondary" id="add-purchase">買った商品を追加</button>
     <h2>お店や全体の写真</h2><div id="visit-photos"><div class="row saved-photos"></div><div class="row photo-previews"></div>
     <label>写真を撮る・選ぶ（複数可）<input name="photos" type="file" accept="image/*" multiple></label><div id="photo-state" class="hint photo-state"></div></div>
     <div id="leave"></div>
@@ -614,7 +617,38 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
   showPicked();
   showSavedPhotos();
   form.addEventListener('input', event => { if (event.target.type !== 'file') keepDraft(); });
-  $('#add-purchase').onclick = () => { addPurchase(); if (shrinking) box.lastElementChild.querySelector('.p-photos').disabled = true; };
+  const addRow = p => { addPurchase(p); if (shrinking) box.lastElementChild.querySelector('.p-photos').disabled = true; };
+  $('#add-purchase').onclick = () => addRow();
+  // レシートの文字から商品を並べ、選んだものだけを「買った商品」へ入れる
+  const receipt = $('#receipt-text'), list = $('#receipt-items');
+  let autoDate = editing || draft ? null : start.visitDate;       // 日付は、自分で変えていないときだけ入れる
+  const fillReceipt = () => {
+    const r = readReceiptItems(receipt.value), dated = r.date && autoDate !== null && field('visitDate').value === autoDate;
+    if (dated) field('visitDate').value = autoDate = r.date;
+    const now = new Set(readPurchases().map(p => normalizeSearch(p.itemId ? items.find(i => i.id === p.itemId)?.name : p.newName)));
+    $('#receipt-result').textContent = !receipt.value.trim() ? '' : (dated ? `日付を${r.date.replaceAll('-', '/')}にしました。` : '')
+      + (!r.items.length ? '商品が見つかりませんでした。' : '入れる商品にチェックを付けてください。' + (r.unsure ? '値段は上から順に組み合わせたので、レシートと見比べてください。' : ''));
+    list.innerHTML = r.items.map((x, i) => {
+      const entered = now.has(normalizeSearch(x.name)), notes = [x.count > 1 ? `${x.count}個（値段は1個分）` : '', entered ? 'もう下に入っています' : ''].filter(Boolean).join('・');
+      return `<label class="check"><input type="checkbox" data-pick="${i}" ${x.pick && !entered ? 'checked' : ''}><span class="grow">${safeText(x.name)}　${x.price === null ? '値段なし' : `${x.price}円`}${notes ? `<span class="hint item-memo">${notes}</span>` : ''}</span></label>`;
+    }).join('') + (r.items.length ? '<button type="button" id="receipt-add"></button>' : '');
+    const add = $('#receipt-add'), chosen = () => [...list.querySelectorAll('[data-pick]:checked')].map(x => r.items[x.dataset.pick]);
+    if (!add) return;
+    const count = () => { const n = chosen().length; add.textContent = n ? `チェックした${n}つを入れる` : '入れる商品を選んでください'; add.disabled = !n; };
+    list.querySelectorAll('[data-pick]').forEach(x => { x.onchange = count; });
+    count();
+    add.onclick = () => {
+      const chosenItems = chosen();
+      for (const x of chosenItems) {
+        const known = items.find(i => normalizeSearch(i.name) === normalizeSearch(x.name));
+        addRow({itemId: known?.id, newName: known ? '' : x.name, price: x.price});
+      }
+      receipt.value = list.innerHTML = '';
+      $('#receipt-result').textContent = `${chosenItems.length}つを下に入れました。違うところは直してください。`;
+      keepDraft();
+    };
+  };
+  bindPaste(receipt, fillReceipt);
   field('photos').onchange = () => addPhotos(field('photos'), '');
   $('#cancel').onclick = () => {
     if (!touched) { closed = true; return leave(); }

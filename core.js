@@ -55,3 +55,58 @@ export function readReceipt(text){
   const company=/(?:株式|有限|合同)会社|\((?:株|有|同)\)/;
   return {phone,address,names:[...found.filter(x=>!company.test(plain(x))),...found.filter(x=>company.test(plain(x)))].slice(0,5)};
 }
+// ---------- レシートの文字から、買った日と商品（名前・1個の値段・個数）を取り出す ----------
+const SUM=/計|税|釣|預/, NOT_ITEM=/計|税|釣|預|現金|カード|クレジット|pay\b|QR|決済|電子マネー|残高|承認|ポイント|会員|対象|値引|割引|領\s*収|レシート|明細|番号|№|\bNo\b|取引|担当|責|レジ(?!袋)|伝票|営業|定休|電話|TEL|FAX|℡|☎|〒|https?:|www\.|ありがとう|有難う|毎度|いらっしゃい|お買|買上|利用|お越し|お待ち|またの|期限|\d{4}[年/.-]\s*\d|\d{1,2}:\d\d/i;
+const ADDRESS=new RegExp(`^(?:${PREF})|^[\\p{Script=Han}ぁ-んァ-ヶー々]{1,8}?[市郡区町村].*(?:\\d-\\d|丁目|番地|\\d番)`,'u');
+const PRICE=/(-\s*)?(@\s*)?(?:(?:[¥\\]|(?<![A-Za-z])Y(?=\s?\d))\s*(-?\d{1,3}(?:[,.]\s?\d{3})+|-?\d+)|(?<![\d,.])(\d{1,3}(?:,\d{3})+|\d+)\s*円|(?<=^|[\s@*※])(\d{1,3}(?:,\d{3})+|\d{2,6})(?=\s*(?:[*※軽内外]|$)|\s+(?:[x×]|\d{1,3}\s*[点個コ])))/gi;
+const COUNT=/(?<=^|\s|円|[\d)]\s*(?=[x×]))(?:[x×]\s*(\d{1,3})(?!\d)|(\d{1,3})\s*(?:[点個コケ](?![入\p{L}])|[x×](?=\s|$)))/giu;
+function receiptLine(line){
+  const values=[]; let count=0, unit=false;
+  let rest=line.replace(PRICE,(all,minus,at,a,b,c,pos)=>{
+    const n=Number(String(a??b??c).replace(/[,.\s]/g,''));
+    if(minus||n<0)return ' ';
+    values.push(n); if(at||/^\s*[x×]/i.test(line.slice(pos+all.length)))unit=true;
+    return ' ';
+  });
+  rest=rest.replace(COUNT,(_,a,b)=>{count=Number(a||b);return ' '});
+  const name=rest.replace(/^[\s*※◎●○■□・#.]+/,'').replace(/^(?:[内外軽]\s+|\(?\d{3,}\)?\s*)/,'').replace(/[\s*※@¥\\.…-]+(?:[内外軽])?$/,'').trim();
+  return {name:/\p{L}/u.test(name)&&name.length>1&&name.length<=60?name:'',values,count,unit};
+}
+export function readReceiptItems(text){
+  const lines=String(text??'').split(/\r\n?|\n/).map(x=>plain(x).replace(/\((?:税込|税抜|税別|内税|外税|軽減?|\d+%|\s)+\)/g,' ').trim()).filter(Boolean);
+  const d=/(20\d\d)\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})/.exec(lines.join('\n'));
+  let date=d?`${d[1]}-${d[2].padStart(2,'0')}-${d[3].padStart(2,'0')}`:'';
+  if(date){const t=new Date(+d[1],d[2]-1,+d[3]);if(localDate(t)!==date)date=''}
+  const skip=l=>NOT_ITEM.test(l)||ADDRESS.test(l);
+  // 店名や住所の部分は読まない。商品は、値段や小計が初めて出る所より前の、最後の見出しの次から始まる
+  let top=lines.findIndex(l=>SUM.test(l)||(!skip(l)&&receiptLine(l).values.length)); if(top<0)top=lines.length;
+  let start=0; for(let i=0;i<top;i++)if(skip(lines[i]))start=i+1;
+  const found=[], loose=[]; let cur=null, ended=false;
+  for(const line of lines.slice(start)){
+    if(skip(line)){
+      if(SUM.test(line)){if(found.some(x=>x.rows.some(r=>r.values.length)))break;ended=true}
+      cur=null; continue;
+    }
+    const row=receiptLine(line);
+    if(row.name){cur=null;if(!ended)found.push(cur={name:row.name,rows:[row]})}
+    else if(row.values.length||row.count)(cur?cur.rows:loose).push(row);
+  }
+  // 商品名だけ、値段だけが、別々にまとまって並ぶとき（縦の列ごとに読まれたとき）は、上から順に組み合わせる
+  const has=x=>x.rows.some(r=>r.values.length), n=found.length, last=found[n-1];
+  let unsure=false;
+  const pair=rows=>{found.forEach((x,i)=>{x.rows=[rows[i]]});unsure=true};
+  if(n>1&&!found.slice(0,-1).some(has)&&!last.rows[0].values.length){
+    const rows=last.rows.slice(1);
+    if(rows.length>=n&&rows.slice(0,n).every(r=>r.values.length))pair(rows);
+  }
+  if(n&&!found.some(has)){const rows=loose.filter(r=>r.values.length);if(rows.length>=n)pair(rows)}
+  const items=[];
+  for(const x of found){
+    const values=x.rows.flatMap(r=>r.values), count=x.rows.reduce((c,r)=>c||r.count,0)||1;
+    let price=values.length?values[0]:null;
+    if(values.length===1&&count>1&&!x.rows.some(r=>r.unit)&&price%count===0)price/=count;   // 「2点 ¥960」は合計なので、1個の値段にする
+    const same=items.find(i=>normalizeSearch(i.name)===normalizeSearch(x.name)&&i.price===price);
+    if(same)same.count+=count; else items.push({name:x.name,price,count,pick:price!==null&&!/袋|保冷|ろうそく|ロウソク|ローソク|キャンドル|箱代|送料/.test(x.name)});
+  }
+  return {date,items,unsure};
+}
