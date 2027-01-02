@@ -392,6 +392,7 @@ function shopForm(existing) {
 // ---------- 商品 ----------
 function itemForm(shopId, existing) {
   frame(existing ? '商品を修正' : '商品を追加', `<form id="item-form" class="stack">
+    ${existing ? '' : '<div class="card"><button type="button" class="secondary" id="item-receipt">レシートから入れる</button><p class="hint">訪問の画面に移ります。買った商品を、まとめて入れられます。</p></div>'}
     <label>商品名 *<input name="name" required value="${safeText(existing?.name)}"></label>
     <label>現在の値段（円）<input name="price" inputmode="numeric" value="${safeText(existing?.price)}"></label>
     <label>メモ<textarea name="memo">${safeText(existing?.memo)}</textarea></label>
@@ -401,6 +402,11 @@ function itemForm(shopId, existing) {
   const form = $('#item-form'), saveButton = form.querySelector('.actions button:not([type=button])');
   const photos = bindPhotoField(form, existing ? state.photos.filter(p => p.itemId === existing.id) : []);
   $('#cancel').onclick = () => { if (photos.canLeave()) detail(shopId); };
+  $('#item-receipt')?.addEventListener('click', () => {
+    const written = ['name', 'price', 'memo'].some(k => form.elements[k].value.trim());
+    if (written && !confirm('ここに書いた内容は保存されません。訪問の画面に移りますか？')) return;
+    if (photos.canLeave()) openVisit(shopId, null, null, true);
+  });
   $('#delete')?.addEventListener('click', async () => {
     if (state.visitItems.some(x => x.itemId === existing.id) || state.photos.some(x => x.itemId === existing.id)) return say('この商品は訪問の記録で使っているため、削除できません');
     if (!confirm(`「${existing.name}」を端末から削除しますか？`)) return;
@@ -455,9 +461,12 @@ function showDraftChoice(box, draft, afterDiscard) {
     afterDiscard();
   };
 }
-async function openVisit(shopId, visitId = null, brokenPhotoId = null) {
+async function openVisit(shopId, visitId = null, brokenPhotoId = null, fromReceipt = false) {
   const draft = await DB.loadDraft();
-  const open = () => visitForm(shopId, state.visits.find(v => v.id === visitId) || null, null, brokenPhotoId);
+  const open = () => {
+    visitForm(shopId, state.visits.find(v => v.id === visitId) || null, null, brokenPhotoId);
+    if (fromReceipt) { $('.receipt').open = true; $('.receipt').scrollIntoView({block: 'start'}); }
+  };
   if (!draft) return open();
   frame('書きかけの訪問', '<div id="draft-box"></div><button class="secondary" id="back">店へ戻る</button>');
   $('#back').onclick = () => detail(shopId);
@@ -627,6 +636,7 @@ function visitForm(shopId, editing = null, draft = null, brokenPhotoId = null) {
     if (dated) field('visitDate').value = autoDate = r.date;
     const now = new Set(readPurchases().map(p => normalizeSearch(p.itemId ? items.find(i => i.id === p.itemId)?.name : p.newName)));
     $('#receipt-result').textContent = !receipt.value.trim() ? '' : (dated ? `日付を${r.date.replaceAll('-', '/')}にしました。` : '')
+      + (!editing && r.date && state.visits.some(v => v.shopId === shopId && v.visitDate === r.date) ? 'この日の訪問は、もう記録があります。そこに足すときは、お店の画面の「訪問を修正」から入れてください。' : '')
       + (!r.items.length ? '商品が見つかりませんでした。' : '入れる商品にチェックを付けてください。' + (r.unsure ? '値段は上から順に組み合わせたので、レシートと見比べてください。' : ''));
     list.innerHTML = r.items.map((x, i) => {
       const entered = now.has(normalizeSearch(x.name)), notes = [x.count > 1 ? `${x.count}個（値段は1個分）` : '', entered ? 'もう下に入っています' : ''].filter(Boolean).join('・');
